@@ -34,11 +34,8 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
     [GeneratedRegex(@"^\s*public\s+(?:(virtual|override|static|const|required)\s+)*([\w\?<>\[\],\.]+)\s+(\w+)\s*\{\s*get\s*;", RegexOptions.Compiled)]
     private static partial Regex PropertyRegex();
 
-    [GeneratedRegex(@"modelBuilder\.Entity<(\w+)>\s*\(\s*\w+\s*=>\s*\{[^}]*?\.HasNoKey\s*\(", RegexOptions.Compiled | RegexOptions.Singleline)]
-    private static partial Regex HasNoKeyRegex();
-
-    [GeneratedRegex(@"modelBuilder\.Entity<(\w+)>\s*\(\s*\w+\s*=>\s*\{[^}]*?\.HasKey\s*\(", RegexOptions.Compiled | RegexOptions.Singleline)]
-    private static partial Regex HasKeyRegex();
+    [GeneratedRegex(@"modelBuilder\.Entity<(\w+)>\s*\(\s*\w+\s*=>\s*\{", RegexOptions.Compiled)]
+    private static partial Regex EntityBlockStartRegex();
 
     public ModelAnalyzer(IFileSystem fs)
     {
@@ -60,14 +57,7 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
         if (_fs.FileExists(contextFile))
         {
             string ctxContent = await _fs.ReadAllTextAsync(contextFile, ct);
-            foreach (Match m in HasNoKeyRegex().Matches(ctxContent))
-            {
-                keylessFromContext.Add(m.Groups[1].Value);
-            }
-            foreach (Match m in HasKeyRegex().Matches(ctxContent))
-            {
-                keyedFromContext.Add(m.Groups[1].Value);
-            }
+            ParseContextKeyConfig(ctxContent, keyedFromContext, keylessFromContext);
         }
 
         var entities = new List<ModelInfo>();
@@ -103,6 +93,10 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
                 if (trimmed.StartsWith("[Keyless", StringComparison.Ordinal))
                 {
                     hasKeylessAttr = true;
+                }
+                if (trimmed.StartsWith("[PrimaryKey(", StringComparison.Ordinal))
+                {
+                    hasKeyAttr = true;
                 }
                 if (trimmed.StartsWith("[Key]", StringComparison.Ordinal) || trimmed.StartsWith("[Key,", StringComparison.Ordinal))
                 {
@@ -165,5 +159,58 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
         }
 
         return new SchemaAnalysisReport(files.Length, entities, keyless, warnings);
+    }
+
+    private static void ParseContextKeyConfig(string ctxContent, HashSet<string> keyed, HashSet<string> keyless)
+    {
+        foreach (Match match in EntityBlockStartRegex().Matches(ctxContent))
+        {
+            string entityName = match.Groups[1].Value;
+            int bodyStart = match.Index + match.Length;
+            int depth = 1;
+            int i = bodyStart;
+            char inQuote = '\0';
+
+            while (i < ctxContent.Length && depth > 0)
+            {
+                char c = ctxContent[i];
+                if (inQuote != '\0')
+                {
+                    if (c == '\\' && i + 1 < ctxContent.Length)
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if (c == inQuote)
+                    {
+                        inQuote = '\0';
+                    }
+                }
+                else if (c is '"' or '\'')
+                {
+                    inQuote = c;
+                }
+                else if (c == '{')
+                {
+                    depth++;
+                }
+                else if (c == '}')
+                {
+                    depth--;
+                }
+                i++;
+            }
+
+            if (depth != 0) continue;
+            string block = ctxContent[bodyStart..(i - 1)];
+            if (block.Contains(".HasNoKey(", StringComparison.Ordinal))
+            {
+                keyless.Add(entityName);
+            }
+            else if (block.Contains(".HasKey(", StringComparison.Ordinal))
+            {
+                keyed.Add(entityName);
+            }
+        }
     }
 }

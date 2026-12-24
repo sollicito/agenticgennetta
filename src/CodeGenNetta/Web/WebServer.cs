@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading.Channels;
 using CodeGenNetta.Agent;
 using CodeGenNetta.Configuration;
 using CodeGenNetta.Generation;
@@ -82,7 +83,10 @@ public static class WebServer
         string runsRoot = Path.GetFullPath(Path.Combine(memory.StateDirectory, "runs"));
         fs.CreateDirectory(runsRoot);
         var runsGuard = new PathGuard(runsRoot);
-        using var concurrencyGate = new SemaphoreSlim(3, 3);
+        int maxConcurrentRuns = int.TryParse(env("CODEGENNETTA_MAX_CONCURRENT_RUNS"), out int parsedConc) && parsedConc is >= 1 and <= 4
+            ? parsedConc
+            : 1;
+        using var concurrencyGate = new SemaphoreSlim(maxConcurrentRuns, maxConcurrentRuns);
 
         WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -275,7 +279,7 @@ public static class WebServer
             });
         });
 
-        app.MapPost("/api/runs", async (HttpRequest httpReq, CancellationToken token) =>
+        async Task<(PreparedRun? Prepared, IResult? ErrorResult)> TryPrepareRunAsync(HttpRequest httpReq, CancellationToken token)
         {
             StartRunRequest? payload;
             try
@@ -284,18 +288,18 @@ public static class WebServer
             }
             catch (JsonException ex)
             {
-                return Results.BadRequest(new { error = $"Invalid JSON payload: {ex.Message}" });
+                return (null, Results.BadRequest(new { error = $"Invalid JSON payload: {ex.Message}" }));
             }
 
             if (payload is null)
             {
-                return Results.BadRequest(new { error = "Request body is required." });
+                return (null, Results.BadRequest(new { error = "Request body is required." }));
             }
 
             string mode = (payload.Mode ?? "migrate").Trim().ToLowerInvariant();
             if (mode is not ("agent" or "migrate"))
             {
-                return Results.BadRequest(new { error = "Mode must be 'agent' or 'migrate'." });
+                return (null, Results.BadRequest(new { error = "Mode must be 'agent' or 'migrate'." }));
             }
 
             bool dryRun = payload.DryRun ?? true;
@@ -313,7 +317,7 @@ public static class WebServer
             {
                 if (!dryRun)
                 {
-                    return Results.BadRequest(new { error = "The built-in sample connection string can only be used with Dry Run enabled." });
+                    return (null, Results.BadRequest(new { error = "The built-in sample connection string can only be used with Dry Run enabled." }));
                 }
 
                 conn = SampleDryRunConnectionString;
@@ -326,10 +330,10 @@ public static class WebServer
             }
             else
             {
-                return Results.BadRequest(new
+                return (null, Results.BadRequest(new
                 {
                     error = "A SQL Server connection string is required. Enter one in the box above, or click 'Run Sample Dry-Run'."
-                });
+                }));
             }
 
             string solutionName = string.IsNullOrWhiteSpace(payload.SolutionName)
@@ -357,7 +361,42 @@ public static class WebServer
             }
             catch (Exception ex) when (ex is ArgumentException)
             {
-                return Results.BadRequest(new { error = SecretRedactor.Redact(ex.Message) });
+                return (null, Results.BadRequest(new { error = SecretRedactor.Redact(ex.Message) }));
+            }
+
+            ILlmClient? llm = null;
+            AgentOptions? effectiveOptions = null;
+            if (mode == "agent")
+            {
+                effectiveOptions = new AgentOptions
+                {
+                    Provider = options.Provider,
+                    GeminiModel = options.GeminiModel,
+                    OpenAiModel = options.OpenAiModel,
+                    OpenAiBaseUrl = options.OpenAiBaseUrl,
+                    MaxTurns = Math.Clamp(payload.MaxTurns ?? options.MaxTurns, 1, 100),
+                    MaxSpecialistTurns = options.MaxSpecialistTurns,
+                    MaxTokenBudget = options.MaxTokenBudget,
+                    MaxContextTokens = options.MaxContextTokens,
+                    MaxToolOutputChars = options.MaxToolOutputChars,
+                    MaxIdenticalFailures = options.MaxIdenticalFailures,
+                    MaxDelegationDepth = options.MaxDelegationDepth,
+                    CommandTimeoutSeconds = options.CommandTimeoutSeconds,
+                    LlmTimeoutSeconds = options.LlmTimeoutSeconds,
+                    MaxRetries = options.MaxRetries,
+                    StateDirectory = options.StateDirectory,
+                    EnableReflection = options.EnableReflection
+                };
+
+                (llm, string? llmError) = LlmClientFactory.TryCreate(effectiveOptions, payload.Provider, payload.Model, getEnv: env);
+                if (llm is null && !(payload.FallbackToDeterministic ?? false))
+                {
+                    return (null, Results.BadRequest(new
+                    {
+                        error = llmError ?? "No LLM API key configured.",
+                        hint = "Configure GEMINI_API_KEY or OPENAI_API_KEY on the Cloud Run service, or enable 'Fallback to deterministic'."
+                    }));
+                }
             }
 
             var connectionTarget = new
@@ -367,77 +406,166 @@ public static class WebServer
                 database = request.DatabaseName
             };
 
+            return (new PreparedRun(mode, payload, request, runId, runOutputDir, dryRun, connectionTarget, llm, effectiveOptions), null);
+        }
+
+        async Task<object> ExecutePreparedRunAsync(PreparedRun prep, Action<string, string, string>? onProgress, CancellationToken token)
+        {
+            string tracePath = memory.GetTracePath(prep.RunId);
+            using var exporter = new JsonlTraceExporter(tracePath, prep.RunId);
+
+            try
+            {
+                if (prep.Llm is not null && prep.EffectiveOptions is not null)
+                {
+                    onProgress?.Invoke("agent", "running", "Autonomous multi-agent supervisor is planning and executing...");
+                    var agent = new MigrationAgent(prep.Llm, tools, pipeline, fs, memory, contextManager, prep.EffectiveOptions, agentLogger);
+                    AgentRunResult agentRes = await agent.RunAsync(prep.Request, prep.Payload.Goal, new AutoApproveGate(), prep.RunId, tracePath, token);
+                    return new
+                    {
+                        report = agentRes.Report,
+                        dryRun = prep.DryRun,
+                        connectionTarget = prep.ConnectionTarget,
+                        finalMessage = agentRes.FinalMessage,
+                        plan = agentRes.Plan,
+                        downloadUrl = CanDownloadRun(runsGuard, fs, prep.RunId) ? $"/api/runs/{prep.RunId}/download" : null
+                    };
+                }
+
+                RunReport report = await pipeline.ExecuteAsync(prep.Request, prep.RunId, tracePath, token, onProgress);
+                return new
+                {
+                    report,
+                    dryRun = prep.DryRun,
+                    connectionTarget = prep.ConnectionTarget,
+                    finalMessage = report.Summary,
+                    plan = (MigrationPlan?)null,
+                    downloadUrl = CanDownloadRun(runsGuard, fs, prep.RunId) ? $"/api/runs/{prep.RunId}/download" : null
+                };
+            }
+            finally
+            {
+                TryCleanupBuildArtifactsAndOldRuns(runsRoot, prep.RunOutputDir, keepCount: 3);
+            }
+        }
+
+        app.MapPost("/api/runs", async (HttpRequest httpReq, CancellationToken token) =>
+        {
+            (PreparedRun? prep, IResult? errorResult) = await TryPrepareRunAsync(httpReq, token);
+            if (errorResult is not null || prep is null) return errorResult!;
+
             if (!await concurrencyGate.WaitAsync(TimeSpan.FromSeconds(5), token))
             {
-                return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+                return Results.Json(
+                    new { error = "Another migration run is already in progress on this instance. Please wait for it to finish." },
+                    statusCode: StatusCodes.Status429TooManyRequests);
             }
 
             try
             {
-                string tracePath = memory.GetTracePath(runId);
-                using var exporter = new JsonlTraceExporter(tracePath, runId);
-
-                if (mode == "agent")
-                {
-                    var effectiveOptions = new AgentOptions
-                    {
-                        Provider = options.Provider,
-                        GeminiModel = options.GeminiModel,
-                        OpenAiModel = options.OpenAiModel,
-                        OpenAiBaseUrl = options.OpenAiBaseUrl,
-                        MaxTurns = Math.Clamp(payload.MaxTurns ?? options.MaxTurns, 1, 100),
-                        MaxSpecialistTurns = options.MaxSpecialistTurns,
-                        MaxTokenBudget = options.MaxTokenBudget,
-                        MaxContextTokens = options.MaxContextTokens,
-                        MaxToolOutputChars = options.MaxToolOutputChars,
-                        MaxIdenticalFailures = options.MaxIdenticalFailures,
-                        MaxDelegationDepth = options.MaxDelegationDepth,
-                        CommandTimeoutSeconds = options.CommandTimeoutSeconds,
-                        LlmTimeoutSeconds = options.LlmTimeoutSeconds,
-                        MaxRetries = options.MaxRetries,
-                        StateDirectory = options.StateDirectory,
-                        EnableReflection = options.EnableReflection
-                    };
-
-                    (ILlmClient? llm, string? error) = LlmClientFactory.TryCreate(effectiveOptions, payload.Provider, payload.Model, getEnv: env);
-                    if (llm is not null)
-                    {
-                        var agent = new MigrationAgent(llm, tools, pipeline, fs, memory, contextManager, effectiveOptions, agentLogger);
-                        AgentRunResult agentRes = await agent.RunAsync(request, payload.Goal, new AutoApproveGate(), runId, tracePath, token);
-                        return Results.Ok(new
-                        {
-                            report = agentRes.Report,
-                            dryRun,
-                            connectionTarget,
-                            finalMessage = agentRes.FinalMessage,
-                            plan = agentRes.Plan,
-                            downloadUrl = CanDownloadRun(runsGuard, fs, runId) ? $"/api/runs/{runId}/download" : null
-                        });
-                    }
-
-                    if (!(payload.FallbackToDeterministic ?? false))
-                    {
-                        return Results.BadRequest(new
-                        {
-                            error = error ?? "No LLM API key configured.",
-                            hint = "Configure GEMINI_API_KEY or OPENAI_API_KEY on the Cloud Run service, or enable 'Fallback to deterministic'."
-                        });
-                    }
-                }
-
-                RunReport report = await pipeline.ExecuteAsync(request, runId, tracePath, token);
-                return Results.Ok(new
-                {
-                    report,
-                    dryRun,
-                    connectionTarget,
-                    finalMessage = report.Summary,
-                    plan = (MigrationPlan?)null,
-                    downloadUrl = CanDownloadRun(runsGuard, fs, runId) ? $"/api/runs/{runId}/download" : null
-                });
+                object responsePayload = await ExecutePreparedRunAsync(prep, null, token);
+                return Results.Ok(responsePayload);
             }
             finally
             {
+                concurrencyGate.Release();
+            }
+        });
+
+        app.MapPost("/api/runs/stream", async (HttpContext httpCtx, CancellationToken token) =>
+        {
+            (PreparedRun? prep, IResult? errorResult) = await TryPrepareRunAsync(httpCtx.Request, token);
+            if (errorResult is not null || prep is null)
+            {
+                await errorResult!.ExecuteAsync(httpCtx);
+                return;
+            }
+
+            if (!await concurrencyGate.WaitAsync(TimeSpan.FromSeconds(5), token))
+            {
+                await Results.Json(
+                    new { error = "Another migration run is already in progress on this instance. Please wait for it to finish." },
+                    statusCode: StatusCodes.Status429TooManyRequests).ExecuteAsync(httpCtx);
+                return;
+            }
+
+            httpCtx.Response.Headers["Content-Type"] = "text/event-stream; charset=utf-8";
+            httpCtx.Response.Headers["Cache-Control"] = "no-cache, no-store";
+            httpCtx.Response.Headers["X-Accel-Buffering"] = "no";
+
+            var channel = Channel.CreateUnbounded<string>();
+            void SendEvent(object evt)
+            {
+                string json = JsonSerializer.Serialize(evt, JsonOptions);
+                channel.Writer.TryWrite($"data: {json}\n\n");
+            }
+
+            Task pump = Task.Run(async () =>
+            {
+                try
+                {
+                    ChannelReader<string> reader = channel.Reader;
+                    Task<bool>? pendingRead = null;
+                    while (!token.IsCancellationRequested)
+                    {
+                        pendingRead ??= reader.WaitToReadAsync(token).AsTask();
+                        using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        Task delay = Task.Delay(TimeSpan.FromSeconds(15), delayCts.Token);
+                        Task finished = await Task.WhenAny(pendingRead, delay);
+                        delayCts.Cancel();
+                        if (finished == pendingRead)
+                        {
+                            bool hasData = await pendingRead;
+                            pendingRead = null;
+                            if (!hasData) break;
+                            while (reader.TryRead(out string? line))
+                            {
+                                await httpCtx.Response.WriteAsync(line, token);
+                            }
+                            await httpCtx.Response.Body.FlushAsync(token);
+                        }
+                        else
+                        {
+                            await httpCtx.Response.WriteAsync(": keepalive\n\n", token);
+                            await httpCtx.Response.Body.FlushAsync(token);
+                        }
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (IOException) { }
+            }, CancellationToken.None);
+
+            try
+            {
+                SendEvent(new
+                {
+                    type = "started",
+                    runId = prep.RunId,
+                    mode = prep.Llm is not null ? "agent" : "migrate",
+                    database = prep.Request.DatabaseName,
+                    solutionName = prep.Request.SolutionName,
+                    dryRun = prep.DryRun
+                });
+
+                void OnProgress(string step, string state, string detail)
+                {
+                    string safe = SecretRedactor.Redact(detail);
+                    if (safe.Length > 500) safe = safe[..500] + "...";
+                    SendEvent(new { type = "progress", runId = prep.RunId, step, state, detail = safe });
+                }
+
+                object responsePayload = await ExecutePreparedRunAsync(prep, OnProgress, token);
+                SendEvent(new { type = "result", payload = responsePayload });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                SendEvent(new { type = "error", error = SecretRedactor.Redact(ex.Message) });
+            }
+            finally
+            {
+                channel.Writer.TryComplete();
+                await pump;
                 concurrencyGate.Release();
             }
         });
@@ -507,6 +635,57 @@ public static class WebServer
 
         await Microsoft.Extensions.Hosting.HostingAbstractionsHostExtensions.RunAsync(app, ct);
         return 0;
+    }
+
+    private sealed record PreparedRun(
+        string Mode,
+        StartRunRequest Payload,
+        MigrationRequest Request,
+        string RunId,
+        string RunOutputDir,
+        bool DryRun,
+        object ConnectionTarget,
+        ILlmClient? Llm,
+        AgentOptions? EffectiveOptions);
+
+    private static void TryCleanupBuildArtifactsAndOldRuns(string runsRoot, string currentRunDir, int keepCount)
+    {
+        try
+        {
+            if (Directory.Exists(currentRunDir))
+            {
+                foreach (string sub in Directory.EnumerateDirectories(currentRunDir, "*", SearchOption.AllDirectories).ToList())
+                {
+                    string name = Path.GetFileName(sub);
+                    if ((name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                         name.Equals("obj", StringComparison.OrdinalIgnoreCase)) &&
+                        Directory.Exists(sub))
+                    {
+                        try { Directory.Delete(sub, recursive: true); } catch { }
+                    }
+                }
+            }
+
+            if (Directory.Exists(runsRoot))
+            {
+                string currentFull = Path.GetFullPath(currentRunDir);
+                List<DirectoryInfo> runDirs = Directory.EnumerateDirectories(runsRoot)
+                    .Select(d => new DirectoryInfo(d))
+                    .Where(d => !d.Name.Equals("mcp-sandbox", StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(d => d.LastWriteTimeUtc)
+                    .ToList();
+
+                foreach (DirectoryInfo oldDir in runDirs.Skip(Math.Max(1, keepCount)))
+                {
+                    if (string.Equals(oldDir.FullName, currentFull, StringComparison.OrdinalIgnoreCase)) continue;
+                    try { oldDir.Delete(recursive: true); } catch { }
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup of ephemeral in-memory tmpfs files
+        }
     }
 
     private static int ResolvePort(int? portArg, Func<string, string?> env)

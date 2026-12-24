@@ -122,6 +122,9 @@ jobs:
             echo "=== doctor ==="
             docker run --rm codegennetta:ci doctor
 
+            echo "=== aspnet-codegenerator --no-build support ==="
+            docker run --rm --entrypoint dotnet codegennetta:ci aspnet-codegenerator -h | grep -q -- --no-build
+
             echo ""
             echo "=== memory seed & search ==="
             docker run --rm -v "$PWD/docker-state:/tmp/.codegennetta" codegennetta:ci memory seed
@@ -158,6 +161,7 @@ jobs:
             done
             curl -sf http://127.0.0.1:18080/healthz && echo ""
             curl -sf http://127.0.0.1:18080/api/tools | grep -q '"count":25'
+            curl -sfN -X POST -H 'Content-Type: application/json' -d '{"mode":"migrate","dryRun":true,"useSample":true}' http://127.0.0.1:18080/api/runs/stream | grep -q '"type":"result"'
             curl -sf -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' http://127.0.0.1:18080/mcp | grep -q '"protocolVersion":"2024-11-05"'
             docker rm -f cgn-web-smoke >/dev/null 2>&1 || true
             trap - EXIT

@@ -67,8 +67,8 @@ internal static class DashboardHtml
             .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.86rem; border: 1px solid rgba(251,191,36,.4); background: rgba(251,191,36,.08); color: #fde68a; display: none; }
             .banner.show { display: block; }
             .banner.ok { border-color: rgba(52,211,153,.4); background: rgba(52,211,153,.08); color: #a7f3d0; }
-            .conn-row { display: flex; gap: 8px; align-items: stretch; }
-            .conn-row input { flex: 1; font-family: var(--mono); font-size: 0.84rem; }
+            .conn-row { display: flex; gap: 8px; align-items: stretch; flex-wrap: wrap; }
+            .conn-row input { flex: 1; min-width: 240px; font-family: var(--mono); font-size: 0.84rem; }
             .conn-row input.masked { -webkit-text-security: disc; }
             .conn-row .btn { white-space: nowrap; padding: 8px 12px; font-size: 0.82rem; }
             .conn-preview { margin-top: 6px; font-size: 0.8rem; color: var(--muted); font-family: var(--mono); }
@@ -175,6 +175,10 @@ internal static class DashboardHtml
                   <div class="actions" style="margin:0" id="runOutputActions"></div>
                 </div>
                 <div id="runOutputNote" class="banner" style="margin:10px 0"></div>
+                <details id="runProgressWrap" style="display:none;margin:8px 0">
+                  <summary id="runProgressSummary">Live Progress Log</summary>
+                  <pre id="runProgressPre" style="max-height:260px;overflow-y:auto"></pre>
+                </details>
                 <pre id="runOutputPre"></pre>
               </div>
             </section>
@@ -261,12 +265,20 @@ internal static class DashboardHtml
               });
             });
 
+            function formatHttpError(status, data, fallback) {
+              if (status === 502 || status === 503 || status === 504) {
+                const label = (data && (data.error || data.raw)) || fallback || 'Service Unavailable';
+                return `HTTP ${status} — ${String(label).trim()}. The Cloud Run container likely restarted, ran out of memory, or hit the request timeout while scaffolding. For large databases, try entering a subset of tables in the Tables box (e.g. Orders,Products), or check Cloud Run Logs.`;
+              }
+              return (data && (data.error || data.raw)) || fallback || ('HTTP ' + status);
+            }
+
             async function api(url, opts) {
               const res = await fetch(url, opts);
               const text = await res.text();
               let data;
               try { data = JSON.parse(text); } catch { data = { raw: text }; }
-              if (!res.ok) throw new Error(data.error || data.raw || ('HTTP ' + res.status));
+              if (!res.ok) throw new Error(formatHttpError(res.status, data, res.statusText));
               return data;
             }
 
@@ -398,13 +410,29 @@ internal static class DashboardHtml
 
             async function startRun(override) {
               const btn = $('runBtn'); const demo = $('demoBtn');
+              const progressWrap = $('runProgressWrap');
+              const progressPre = $('runProgressPre');
+              const progressSummary = $('runProgressSummary');
+              const note = $('runOutputNote');
               btn.disabled = demo.disabled = true;
               $('runOutputCard').style.display = 'block';
-              $('runOutputTitle').textContent = 'Running...';
+              $('runOutputTitle').textContent = 'Starting...';
               $('runOutputActions').innerHTML = '';
-              $('runOutputNote').className = 'banner';
-              $('runOutputNote').textContent = '';
-              $('runOutputPre').textContent = 'Executing migration run...';
+              note.className = 'banner';
+              note.textContent = '';
+              progressWrap.style.display = 'none';
+              progressWrap.open = false;
+              progressPre.textContent = '';
+              progressSummary.textContent = 'Live Progress Log';
+              $('runOutputPre').textContent = 'Connecting to server...';
+              let eventCount = 0;
+              function appendLog(line) {
+                eventCount++;
+                const ts = new Date().toTimeString().slice(0, 8);
+                progressPre.textContent += (progressPre.textContent ? '\n' : '') + `[${ts}] ${line}`;
+                progressPre.scrollTop = progressPre.scrollHeight;
+                progressSummary.textContent = `Live Progress Log (${eventCount} events)`;
+              }
               try {
                 const rawConn = $('connStr').value.trim();
                 if (!override && !rawConn && !defaultConnectionConfigured) {
@@ -426,7 +454,71 @@ internal static class DashboardHtml
                   skipTests: $('skipTests').checked,
                   tables
                 };
-                const res = await api('/api/runs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+                const httpRes = await fetch('/api/runs/stream', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(payload)
+                });
+                if (!httpRes.ok) {
+                  const errText = await httpRes.text();
+                  let errData;
+                  try { errData = JSON.parse(errText); } catch { errData = { raw: errText }; }
+                  throw new Error(formatHttpError(httpRes.status, errData, httpRes.statusText));
+                }
+
+                progressWrap.style.display = 'block';
+                progressWrap.open = true;
+                $('runOutputTitle').textContent = 'Running...';
+                $('runOutputPre').textContent = 'Streaming live progress above — full report will appear here when finished...';
+
+                let finalResult = null;
+                let streamError = null;
+                const handleEvent = ev => {
+                  if (ev.type === 'started') {
+                    $('runOutputTitle').textContent = `Running ${ev.runId}...`;
+                    appendLog(`Started ${ev.runId} (${ev.mode}, ${ev.dryRun ? 'dry-run' : 'live'}) — database "${ev.database}" -> ${ev.solutionName}`);
+                  } else if (ev.type === 'progress') {
+                    $('runOutputTitle').textContent = `Running — ${ev.step}...`;
+                    appendLog(`${ev.step} [${ev.state}]: ${ev.detail}`);
+                  } else if (ev.type === 'result') {
+                    finalResult = ev.payload;
+                  } else if (ev.type === 'error') {
+                    streamError = ev.error || 'Unknown server error.';
+                  }
+                };
+                const parseFrame = frame => {
+                  for (const line of frame.split('\n')) {
+                    if (line.startsWith('data: ')) {
+                      try { handleEvent(JSON.parse(line.slice(6))); } catch { }
+                    }
+                  }
+                };
+
+                if (httpRes.body && typeof httpRes.body.getReader === 'function') {
+                  const reader = httpRes.body.getReader();
+                  const decoder = new TextDecoder();
+                  let buffer = '';
+                  while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+                    let idx;
+                    while ((idx = buffer.indexOf('\n\n')) !== -1) {
+                      parseFrame(buffer.slice(0, idx));
+                      buffer = buffer.slice(idx + 2);
+                    }
+                  }
+                  if (buffer.trim()) parseFrame(buffer);
+                } else {
+                  parseFrame((await httpRes.text()).replace(/\r\n/g, '\n'));
+                }
+
+                if (streamError) throw new Error(streamError);
+                if (!finalResult) {
+                  throw new Error('Connection closed before the run finished. The Cloud Run container likely restarted, ran out of memory, or hit the request timeout. Check the last line of the progress log above — for large databases, try filtering a subset of tables in the Tables box.');
+                }
+
+                const res = finalResult;
                 $('runOutputTitle').textContent = `Run ${res.report.runId} — ${res.report.status}`;
                 const actions = [`<button class="btn secondary" onclick="viewTrace('${esc(res.report.runId)}', true)">View Trace</button>`];
                 const failed = res.report && res.report.status === 'failed';
@@ -436,21 +528,26 @@ internal static class DashboardHtml
                     : `<a class="btn ok" href="${esc(res.downloadUrl)}" style="text-decoration:none">Download .zip</a>`);
                 }
                 $('runOutputActions').innerHTML = actions.join('');
-                const note = $('runOutputNote');
                 if (res.dryRun || payload.dryRun) {
                   note.className = 'banner show';
                   note.textContent = 'Dry run only — no database connection was opened and no files were generated. Uncheck "Dry Run" and click "Run Migration" to read your schema and generate the downloadable .zip.';
+                  progressWrap.open = false;
                 } else if (failed) {
                   note.className = 'banner show';
-                  note.textContent = 'Migration failed before finishing. Inspect the error below (for Cloud Run, make sure your SQL Server is network-reachable and uses SQL authentication).';
+                  note.textContent = 'Migration failed before finishing. Inspect the progress log and error below (for Cloud Run, make sure your SQL Server is network-reachable and uses SQL authentication).';
+                  progressWrap.open = true;
                 } else if (res.downloadUrl) {
                   note.className = 'banner ok show';
                   note.textContent = `Generated ${res.report.outputName} from database "${res.report.database}". Click "Download .zip" and follow its README.md to configure your connection string and run it.`;
+                  progressWrap.open = false;
                 }
                 $('runOutputPre').textContent = JSON.stringify(res, null, 2);
                 loadStatus();
               } catch (e) {
                 $('runOutputTitle').textContent = 'Run Failed';
+                note.className = 'banner show';
+                note.textContent = e.message;
+                if (eventCount > 0) progressWrap.open = true;
                 $('runOutputPre').textContent = e.message;
               } finally {
                 btn.disabled = demo.disabled = false;
@@ -465,6 +562,7 @@ internal static class DashboardHtml
               $('runOutputActions').innerHTML = '';
               $('runOutputNote').className = 'banner';
               $('runOutputNote').textContent = '';
+              $('runProgressWrap').style.display = 'none';
               $('runOutputPre').textContent = 'Checking dotnet SDK, dotnet-ef, and dotnet-aspnet-codegenerator...';
               try {
                 const d = await api('/api/doctor');

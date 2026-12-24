@@ -98,12 +98,15 @@ public sealed class MigrationPipelineTests : IDisposable
         report.Status.Should().Be("succeeded_with_warnings");
         report.Warnings.Should().Contain(w => w.Contains("SalesView"));
 
-        // Verify InMemory package installed for generated test project
-        _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Contains("Microsoft.EntityFrameworkCore.InMemory")), req.TestProjectPath, It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Once);
+        // Verify InMemory package installed with --no-restore followed by a single restore
+        _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Contains("Microsoft.EntityFrameworkCore.InMemory") && a.Contains("--no-restore")), req.TestProjectPath, It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Once);
+        _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Count > 0 && a[0] == "restore"), req.ProjectPath, It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Once);
+        _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Count > 0 && a[0] == "restore"), req.TestProjectPath, It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Once);
 
-        // Verify keyless model was NOT passed to aspnet-codegenerator
+        // Verify keyless model was NOT passed to aspnet-codegenerator, and keyed model used --no-build before controller
+        report.Steps.Should().Contain(s => s.Name == "build_before_scaffold" && s.Status == "ok");
         _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Contains("SalesViewController")), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Never);
-        _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Contains("ProductController")), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Once);
+        _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Count >= 3 && a[1] == "--no-build" && a[2] == "controller" && a.Contains("ProductController")), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Once);
 
         // Verify no secret leaked into Program.cs or appsettings.json
         (await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "Program.cs"))).Should().NotContain("SuperSecretPassword");

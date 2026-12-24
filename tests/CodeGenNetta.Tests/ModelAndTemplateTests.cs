@@ -106,6 +106,10 @@ public sealed class ModelAndTemplateTests : IDisposable
                     modelBuilder.Entity<AuditLog>(entity => {
                         entity.HasKey(e => e.LogCode);
                     });
+                    modelBuilder.Entity<TriggeredOrder>(entity => {
+                        entity.ToTable("TriggeredOrders", tb => { tb.HasTrigger("tr_Orders"); });
+                        entity.HasKey(e => e.OrderCode);
+                    });
                 }
             }
             """);
@@ -113,13 +117,15 @@ public sealed class ModelAndTemplateTests : IDisposable
         await _fs.WriteAllTextAsync(Path.Combine(_tempDir, "Product.Display.partial.cs"), "public partial class Product { }\npublic sealed class ProductDisplayMetadata { }\n");
         await _fs.WriteAllTextAsync(Path.Combine(_tempDir, "Product.partial.cs"), "public partial class Product { public bool IsOnSale { get; set; } }\n");
         await _fs.WriteAllTextAsync(Path.Combine(_tempDir, "AuditLog.cs"), "public class AuditLog\n{\n    public string LogCode { get; set; } = \"\";\n}\n");
+        await _fs.WriteAllTextAsync(Path.Combine(_tempDir, "TriggeredOrder.cs"), "public class TriggeredOrder\n{\n    public string OrderCode { get; set; } = \"\";\n}\n");
+        await _fs.WriteAllTextAsync(Path.Combine(_tempDir, "CompositeTagged.cs"), "[PrimaryKey(\"TenantId\", \"Code\")]\npublic class CompositeTagged\n{\n    public int TenantId { get; set; }\n    public string Code { get; set; } = \"\";\n}\n");
         await _fs.WriteAllTextAsync(Path.Combine(_tempDir, "SalesSummaryView.cs"), "public class SalesSummaryView\n{\n    public int Id { get; set; }\n    public decimal Total { get; set; }\n}\n");
         await _fs.WriteAllTextAsync(Path.Combine(_tempDir, "ErrorViewModel.cs"), "public class ErrorViewModel\n{\n    public string? RequestId { get; set; }\n}\n");
 
         var analyzer = new ModelAnalyzer(_fs);
         SchemaAnalysisReport report = await analyzer.AnalyzeAsync(_tempDir, "ShopContext");
 
-        report.Entities.Select(e => e.Name).Should().BeEquivalentTo(["Product", "AuditLog"]);
+        report.Entities.Select(e => e.Name).Should().BeEquivalentTo(["Product", "AuditLog", "TriggeredOrder", "CompositeTagged"]);
         report.KeylessEntities.Select(e => e.Name).Should().BeEquivalentTo(["SalesSummaryView"]);
         report.Warnings.Should().ContainSingle(w => w.Contains("SalesSummaryView"));
     }

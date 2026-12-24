@@ -159,15 +159,17 @@ public sealed class MigrationPipeline
 
         foreach ((string pkg, string ver) in mainPackages)
         {
-            await RunRequiredWithRetryAsync("dotnet", ["add", "package", pkg, "--version", ver], request.ProjectPath, ct);
+            await RunRequiredAsync("dotnet", ["add", "package", pkg, "--version", ver, "--no-restore"], request.ProjectPath, ct);
         }
+        await RunRequiredWithRetryAsync("dotnet", ["restore", "--nologo"], request.ProjectPath, ct);
 
         if (!request.SkipTests)
         {
             foreach ((string pkg, string ver) in testPackages)
             {
-                await RunRequiredWithRetryAsync("dotnet", ["add", "package", pkg, "--version", ver], request.TestProjectPath, ct);
+                await RunRequiredAsync("dotnet", ["add", "package", pkg, "--version", ver, "--no-restore"], request.TestProjectPath, ct);
             }
+            await RunRequiredWithRetryAsync("dotnet", ["restore", "--nologo"], request.TestProjectPath, ct);
         }
 
         return $"Added {mainPackages.Count} main packages" + (request.SkipTests ? "." : $" and {testPackages.Count} test packages.");
@@ -273,12 +275,13 @@ public sealed class MigrationPipeline
             : "Updated Program.cs and wrote placeholder to appsettings.json (set ConnectionStrings__DefaultConnection or user-secrets before running).";
     }
 
-    public async Task<ProcessResult> ScaffoldMvcControllerAsync(MigrationRequest request, string modelName, CancellationToken ct = default)
+    public async Task<ProcessResult> ScaffoldMvcControllerAsync(MigrationRequest request, string modelName, CancellationToken ct = default, bool noBuild = false)
     {
         InputValidator.ValidateModelName(modelName);
-        string[] args =
-        [
-            "aspnet-codegenerator", "controller",
+        var args = new List<string> { "aspnet-codegenerator" };
+        if (noBuild) args.Add("--no-build");
+        args.AddRange([
+            "controller",
             "-name", $"{modelName}Controller",
             "-m", modelName,
             "-dc", request.ContextName,
@@ -286,7 +289,7 @@ public sealed class MigrationPipeline
             "--useDefaultLayout",
             "--referenceScriptLibraries",
             "-f"
-        ];
+        ]);
 
         if (request.DryRun)
         {
@@ -296,19 +299,20 @@ public sealed class MigrationPipeline
         return await _processRunner.RunAsync("dotnet", args, request.ProjectPath, ct: ct);
     }
 
-    public async Task<ProcessResult> ScaffoldApiControllerAsync(MigrationRequest request, string modelName, CancellationToken ct = default)
+    public async Task<ProcessResult> ScaffoldApiControllerAsync(MigrationRequest request, string modelName, CancellationToken ct = default, bool noBuild = false)
     {
         InputValidator.ValidateModelName(modelName);
-        string[] args =
-        [
-            "aspnet-codegenerator", "controller",
+        var args = new List<string> { "aspnet-codegenerator" };
+        if (noBuild) args.Add("--no-build");
+        args.AddRange([
+            "controller",
             "-name", $"{modelName}ApiController",
             "-api", "-async",
             "-m", modelName,
             "-dc", request.ContextName,
             "--relativeFolderPath", "Controllers/Api",
             "-f"
-        ];
+        ]);
 
         if (request.DryRun)
         {
@@ -357,13 +361,20 @@ public sealed class MigrationPipeline
 
     public async Task<ProcessResult> RunBuildAsync(MigrationRequest request, CancellationToken ct = default)
     {
-        string[] args = ["build", $"{request.SolutionName}.sln", "--nologo"];
+        string[] args = ["build", $"{request.SolutionName}.sln", "--nologo", "--disable-build-servers", "-p:UseSharedCompilation=false"];
         if (request.DryRun)
         {
             return new ProcessResult(0, "[dry-run] Would run dotnet build", string.Empty, TimeSpan.Zero, false, "dotnet build");
         }
         return await _processRunner.RunAsync("dotnet", args, request.OutputDirectory, ct: ct);
     }
+
+    private Task<ProcessResult> RunProjectBuildAsync(MigrationRequest request, CancellationToken ct) =>
+        _processRunner.RunAsync(
+            "dotnet",
+            ["build", $"{request.SolutionName}.csproj", "--nologo", "--disable-build-servers", "-p:UseSharedCompilation=false"],
+            request.ProjectPath,
+            ct: ct);
 
     public async Task<ProcessResult> RunTestsAsync(MigrationRequest request, CancellationToken ct = default)
     {
@@ -375,7 +386,12 @@ public sealed class MigrationPipeline
         return await _processRunner.RunAsync("dotnet", args, request.OutputDirectory, ct: ct);
     }
 
-    public async Task<RunReport> ExecuteAsync(MigrationRequest request, string runId, string? traceFile = null, CancellationToken ct = default)
+    public async Task<RunReport> ExecuteAsync(
+        MigrationRequest request,
+        string runId,
+        string? traceFile = null,
+        CancellationToken ct = default,
+        Action<string, string, string>? onProgress = null)
     {
         DateTimeOffset startedAt = DateTimeOffset.UtcNow;
         var steps = new List<StepOutcome>();
@@ -410,9 +426,11 @@ public sealed class MigrationPipeline
             {
                 _logger.LogInformation("Skipping already-completed step {Step} (resumed)", name);
                 steps.Add(new StepOutcome(name, "skipped", 0, "Resumed from checkpoint"));
+                onProgress?.Invoke(name, "skipped", "Resumed from checkpoint");
                 return;
             }
 
+            onProgress?.Invoke(name, "running", $"Starting {name}...");
             using Activity? span = Telemetry.ActivitySource.StartActivity($"pipeline.step.{name}");
             span?.SetTag("agent.run_id", runId);
             var sw = Stopwatch.StartNew();
@@ -426,6 +444,7 @@ public sealed class MigrationPipeline
                     checkpoint.CompletedSteps.Add(name);
                     await _memoryStore.SaveCheckpointAsync(checkpoint, ct);
                 }
+                onProgress?.Invoke(name, "ok", $"{detail} ({sw.Elapsed.TotalMilliseconds:F0} ms)");
                 _logger.LogInformation("Completed step {Step} in {DurationMs:F1}ms: {Detail}", name, sw.Elapsed.TotalMilliseconds, detail);
             }
             catch (Exception ex)
@@ -435,6 +454,7 @@ public sealed class MigrationPipeline
                 span?.SetStatus(ActivityStatusCode.Error, msg);
                 steps.Add(new StepOutcome(name, "failed", Math.Round(sw.Elapsed.TotalMilliseconds, 2), msg));
                 errors.Add($"{name}: {msg}");
+                onProgress?.Invoke(name, "failed", msg);
                 throw;
             }
         }
@@ -474,13 +494,32 @@ public sealed class MigrationPipeline
 
             await RunStepAsync("configure_program", () => ConfigureProgramAndSettingsAsync(request, ct));
 
+            bool useNoBuildScaffold = !request.DryRun && scaffoldableModels.Count > 0;
+            if (scaffoldableModels.Count > 0)
+            {
+                await RunStepAsync("build_before_scaffold", async () =>
+                {
+                    if (request.DryRun)
+                    {
+                        return "[dry-run] Would build project once before controller scaffolding (--no-build).";
+                    }
+
+                    ProcessResult preBuild = await RunProjectBuildAsync(request, ct);
+                    if (!preBuild.Success)
+                    {
+                        throw new InvalidOperationException($"Project failed to build before scaffolding (exit {preBuild.ExitCode}): {preBuild.CombinedOutput}");
+                    }
+                    return "Built project once (scaffolding controllers with --no-build).";
+                });
+            }
+
             await RunStepAsync("scaffold_mvc_controllers", async () =>
-                await ScaffoldControllersBatchAsync(request, scaffoldableModels, isApi: false, warnings, ct));
+                await ScaffoldControllersBatchAsync(request, scaffoldableModels, isApi: false, useNoBuildScaffold, warnings, onProgress, ct));
 
             if (!request.SkipApi)
             {
                 await RunStepAsync("scaffold_api_controllers", async () =>
-                    await ScaffoldControllersBatchAsync(request, scaffoldableModels, isApi: true, warnings, ct));
+                    await ScaffoldControllersBatchAsync(request, scaffoldableModels, isApi: true, useNoBuildScaffold, warnings, onProgress, ct));
             }
 
             await RunStepAsync("update_layout", () => UpdateLayoutAsync(request, scaffoldableModels, ct));
@@ -553,7 +592,9 @@ public sealed class MigrationPipeline
         MigrationRequest request,
         IReadOnlyList<string> models,
         bool isApi,
+        bool noBuild,
         List<string> warnings,
+        Action<string, string, string>? onProgress,
         CancellationToken ct)
     {
         if (models.Count == 0)
@@ -561,6 +602,7 @@ public sealed class MigrationPipeline
             return "No keyed entities to scaffold.";
         }
 
+        string stepName = isApi ? "scaffold_api_controllers" : "scaffold_mvc_controllers";
         int succeeded = 0;
         int failed = 0;
         using var sem = new SemaphoreSlim(request.MaxParallelScaffolds);
@@ -572,17 +614,27 @@ public sealed class MigrationPipeline
             try
             {
                 ProcessResult res = isApi
-                    ? await ScaffoldApiControllerAsync(request, model, ct)
-                    : await ScaffoldMvcControllerAsync(request, model, ct);
+                    ? await ScaffoldApiControllerAsync(request, model, ct, noBuild)
+                    : await ScaffoldMvcControllerAsync(request, model, ct, noBuild);
+                int done;
+                string? warnMsg = null;
                 lock (sync)
                 {
                     if (res.Success) succeeded++;
                     else
                     {
                         failed++;
-                        warnings.Add($"Failed to scaffold {(isApi ? "API" : "MVC")} controller for '{model}': {FirstNonEmptyLine(res.CombinedOutput)}");
+                        warnMsg = $"Failed to scaffold {(isApi ? "API" : "MVC")} controller for '{model}': {FirstNonEmptyLine(res.CombinedOutput)}";
+                        warnings.Add(warnMsg);
                     }
+                    done = succeeded + failed;
                 }
+                onProgress?.Invoke(
+                    stepName,
+                    res.Success ? "progress" : "warning",
+                    res.Success
+                        ? $"{done}/{models.Count} — {model} ({res.Duration.TotalSeconds:F1}s)"
+                        : $"{done}/{models.Count} — {model} skipped ({FirstNonEmptyLine(res.CombinedOutput)})");
             }
             finally
             {
