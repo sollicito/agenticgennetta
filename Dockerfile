@@ -10,6 +10,7 @@ COPY evals/CodeGenNetta.Evals/CodeGenNetta.Evals.csproj evals/CodeGenNetta.Evals
 
 RUN dotnet restore src/CodeGenNetta/CodeGenNetta.csproj
 
+COPY docs/ docs/
 COPY src/ src/
 RUN dotnet publish src/CodeGenNetta/CodeGenNetta.csproj -c Release -o /app/publish --no-restore
 

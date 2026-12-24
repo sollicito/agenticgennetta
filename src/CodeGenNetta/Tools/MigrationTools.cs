@@ -246,11 +246,12 @@ public static class MigrationTools
             "Scaffold an ASP.NET Core MVC controller and Razor CRUD views for a single keyed model.",
             ToolRiskLevel.Mutating,
             true,
-            """{"type":"object","properties":{"model":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"}},"required":["model"],"additionalProperties":false}""",
+            """{"type":"object","properties":{"model":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"no_build":{"type":"boolean"}},"required":["model"],"additionalProperties":false}""",
             async (args, ctx, ct) =>
             {
                 string model = args.GetProperty("model").GetString()!;
-                ProcessResult res = await ctx.Pipeline.ScaffoldMvcControllerAsync(ctx.Request, model, ct);
+                bool noBuild = GetOptionalBool(args, "no_build") ?? false;
+                ProcessResult res = await ctx.Pipeline.ScaffoldMvcControllerAsync(ctx.Request, model, ct, noBuild);
                 return res.Success
                     ? ToolResult.Ok($"Scaffolded MVC controller and views for '{model}'.")
                     : ToolResult.Fail("SCAFFOLD_FAILED", $"MVC scaffold failed for '{model}' (exit {res.ExitCode}): {res.CombinedOutput}", isRetryable: false);
@@ -261,11 +262,12 @@ public static class MigrationTools
             "Scaffold an ASP.NET Core REST API controller for a single keyed model under Controllers/Api.",
             ToolRiskLevel.Mutating,
             true,
-            """{"type":"object","properties":{"model":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"}},"required":["model"],"additionalProperties":false}""",
+            """{"type":"object","properties":{"model":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"no_build":{"type":"boolean"}},"required":["model"],"additionalProperties":false}""",
             async (args, ctx, ct) =>
             {
                 string model = args.GetProperty("model").GetString()!;
-                ProcessResult res = await ctx.Pipeline.ScaffoldApiControllerAsync(ctx.Request, model, ct);
+                bool noBuild = GetOptionalBool(args, "no_build") ?? false;
+                ProcessResult res = await ctx.Pipeline.ScaffoldApiControllerAsync(ctx.Request, model, ct, noBuild);
                 return res.Success
                     ? ToolResult.Ok($"Scaffolded API controller for '{model}'.")
                     : ToolResult.Fail("SCAFFOLD_FAILED", $"API scaffold failed for '{model}' (exit {res.ExitCode}): {res.CombinedOutput}", isRetryable: false);
@@ -283,19 +285,30 @@ public static class MigrationTools
                     ?? (ctx.ScopedModels.Count > 0 ? [.. ctx.ScopedModels] : (await ctx.Pipeline.AnalyzeModelsAsync(ctx.Request, ct)).Entities.Select(e => e.Name).ToList());
                 bool includeApi = GetOptionalBool(args, "include_api") ?? !ctx.Request.SkipApi;
 
+                bool useNoBuild = false;
+                if (!ctx.Request.DryRun && models.Count > 1)
+                {
+                    ProcessResult preBuild = await ctx.Pipeline.RunProjectBuildAsync(ctx.Request, ct);
+                    if (!preBuild.Success)
+                    {
+                        return ToolResult.Fail("BUILD_FAILED", $"Pre-scaffold build failed (exit {preBuild.ExitCode}):\n{preBuild.CombinedOutput}", isRetryable: true);
+                    }
+                    useNoBuild = true;
+                }
+
                 var mvcOk = new List<string>();
                 var apiOk = new List<string>();
                 var failures = new List<object>();
 
                 foreach (string model in models)
                 {
-                    ProcessResult mvc = await ctx.Pipeline.ScaffoldMvcControllerAsync(ctx.Request, model, ct);
+                    ProcessResult mvc = await ctx.Pipeline.ScaffoldMvcControllerAsync(ctx.Request, model, ct, useNoBuild);
                     if (mvc.Success) mvcOk.Add(model);
                     else failures.Add(new { model, kind = "mvc", error = FirstLine(mvc.CombinedOutput) });
 
                     if (includeApi)
                     {
-                        ProcessResult api = await ctx.Pipeline.ScaffoldApiControllerAsync(ctx.Request, model, ct);
+                        ProcessResult api = await ctx.Pipeline.ScaffoldApiControllerAsync(ctx.Request, model, ct, useNoBuild);
                         if (api.Success) apiOk.Add(model);
                         else failures.Add(new { model, kind = "api", error = FirstLine(api.CombinedOutput) });
                     }

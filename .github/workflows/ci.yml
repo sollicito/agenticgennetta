@@ -63,6 +63,10 @@ jobs:
           echo "Line coverage: ${LINE_RATE}%"
           echo "::notice title=Line Coverage::${LINE_RATE}%"
           echo "### Line Coverage: ${LINE_RATE}%" >> "$GITHUB_STEP_SUMMARY"
+          python3 -c "import sys; rate=float('${LINE_RATE}'); sys.exit(0 if rate >= 70.0 else 1)" || {
+            echo "::error title=Coverage Below Threshold::Line coverage ${LINE_RATE}% is below the 70.0% minimum."
+            exit 1
+          }
 
       - name: Verify MCP stdio handshake
         shell: pwsh
@@ -164,6 +168,11 @@ jobs:
             curl -sf http://127.0.0.1:18080/api/tools | grep -q '"count":25'
             SSE_OUT=$(curl -sfN -X POST -H 'Content-Type: application/json' -d '{"mode":"migrate","dryRun":true,"useSample":true}' http://127.0.0.1:18080/api/runs/stream)
             grep -q '"type":"result"' <<< "$SSE_OUT"
+            SPEC_MD=$(curl -sf http://127.0.0.1:18080/api/spec/md)
+            grep -q '^# CodeGenNetta' <<< "$SPEC_MD"
+            curl -sf http://127.0.0.1:18080/api/spec/pdf -o /tmp/spec-check.pdf
+            head -c 4 /tmp/spec-check.pdf | grep -q '%PDF'
+            rm -f /tmp/spec-check.pdf
             curl -sf -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' http://127.0.0.1:18080/mcp | grep -q '"protocolVersion":"2024-11-05"'
             docker rm -f cgn-web-smoke >/dev/null 2>&1 || true
             trap - EXIT

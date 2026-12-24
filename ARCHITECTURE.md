@@ -2,18 +2,24 @@
 
 ## System Overview
 
-CodeGenNetta is a **multi-agent .NET 8 SQL Server migration system** with three execution surfaces sharing the same validated tool registry and scaffolding engine:
+CodeGenNetta is a **multi-agent .NET 8 SQL Server migration system** with four execution surfaces sharing the same validated tool registry and scaffolding engine:
 
 1. **Autonomous Agent (`agent`)**: A supervisor-and-specialist ReAct/plan-and-execute loop backed by Google Gemini or any OpenAI-compatible Chat Completions API.
-2. **MCP Server (`mcp`)**: A Model Context Protocol (JSON-RPC 2.0, `2024-11-05`) stdio server exposing CodeGenNetta's tools, resources, and prompts to external agent hosts (Antigravity, Claude Desktop, VS Code, Cursor).
-3. **Deterministic Pipeline (`migrate`)**: A resumable, checkpointed, zero-LLM 10+ step pipeline for CI/batch runs or offline `--fallback` execution.
+2. **MCP Server (`mcp`)**: A Model Context Protocol (JSON-RPC 2.0, `2024-11-05`) stdio server exposing 24 of 25 tools, 2 resources, and 2 prompts to external agent hosts (Antigravity, Claude Desktop, VS Code, Cursor).
+3. **Deterministic Pipeline (`migrate`)**: A resumable, checkpointed, zero-LLM 11-step pipeline for CI/batch runs or offline `--fallback` execution (with single-build `--no-build` controller scaffolding).
+4. **Web Dashboard, REST, SSE & HTTP MCP (`serve`)**: A Kestrel Minimal API hosting a Google Material 3 pastel dashboard, `POST /api/runs/stream` live progress via Server-Sent Events, `.zip` downloads, `POST /mcp`, and downloadable Markdown/PDF specifications (`/api/spec/md`, `/api/spec/pdf`).
 
 ```mermaid
 flowchart TD
+    UI["Web Browser (Google Pastel UI)"] --> Web["WebServer.cs (REST + SSE + POST /mcp)"]
     User["CLI / MCP Client"] --> Entry["Program.cs (DI + OTel + Logging)"]
+    Entry --> Web
     Entry --> Agent["MigrationAgent (Supervisor)"]
     Entry --> Mcp["McpServer (JSON-RPC 2.0 stdio)"]
     Entry --> Pipe["MigrationPipeline (Deterministic)"]
+    Web --> Agent
+    Web --> Pipe
+    Web --> Mcp
 
     Agent <--> Llm["ILlmClient (Gemini / OpenAI-Compatible)"]
     Agent <--> Ctx["ContextManager (Token Budget + Compaction)"]
@@ -55,7 +61,7 @@ flowchart TD
 - **Supervisor + 4 scoped specialists** (`AgentModels.cs`, `MigrationAgent.cs`): `schema_analyst` (read-only), `code_scaffolder`, `build_repair`, and `test_auditor`, each with a strict `AllowedTools` allow-list, isolated message window, shared global token counter, delegation depth cap (`MaxDelegationDepth`), and nested `agent.delegate` trace span.
 - **Hybrid tool dispatch**: Batches containing only `ReadOnly` tools run concurrently via `Task.WhenAll`; batches with any `Mutating`/`Destructive` tool run sequentially in order.
 - **Reliability guardrails**: `MaxTurns`, `MaxTokenBudget`, `MaxIdenticalFailures` stuck-loop detection (with a reflection nudge before halting), `CancellationToken` (`Ctrl+C`), per-command timeouts with process-tree kill, transient retries with exponential backoff (NuGet & HTTP `429`/`5xx`), and post-run best-effort reflection (`RunReflectionAsync`) to persist novel lessons.
-- **Keyless entity awareness**: `ModelAnalyzer` inspects `Models/*.cs` and `OnModelCreating` (`HasNoKey` / `[Keyless]` / `HasKey`) so views and keyless tables are reported as warnings and skipped during CRUD scaffolding instead of crashing `aspnet-codegenerator`.
+- **Keyless entity & partial-class awareness**: `ModelAnalyzer` brace-depth scans `OnModelCreating` (handling nested blocks such as `HasTrigger`), recognizes `[Key]`/`[PrimaryKey]`/`[Keyless]`, and skips `*.partial.cs` so views and keyless tables are warned and skipped instead of crashing `aspnet-codegenerator`. `ModelEnricher` emits `[Display]` labels into `Models/<Entity>.Display.partial.cs` (`[ModelMetadataType]`) so `--force` re-scaffolding preserves them.
 
 ### 4. Observability & Tracing
 - **OpenTelemetry** (`Telemetry.cs`, `Program.cs`): `ActivitySource` (`agent.run`, `agent.turn`, `agent.delegate`, `agent.compact`, `agent.reflect`, `llm.complete`, `tool.execute`, `pipeline.migrate`, `pipeline.step.*`) with GenAI semantic tags (`gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.tool.name`) and `Meter` counters/histograms. Exports over OTLP whenever `OTEL_EXPORTER_OTLP_ENDPOINT` is set.
@@ -66,4 +72,5 @@ flowchart TD
 ### 5. Infrastructure & CI/CD
 - **Clean 3-project solution**: `src/CodeGenNetta`, `tests/CodeGenNetta.Tests`, and `evals/CodeGenNetta.Evals` with `TreatWarningsAsErrors=true` on production and eval projects.
 - **Reproducible tooling**: `global.json` (`.NET 8+`, prereleases disabled), `.config/dotnet-tools.json` (`dotnet-ef` 8.0.11, `dotnet-aspnet-codegenerator` 8.0.7), `appsettings.json`, `.editorconfig`, `.gitignore`, and multi-stage `Dockerfile`.
-- **GitHub Actions** (`.github/workflows/ci.yml`): Cross-platform (`ubuntu-latest` + `windows-latest`) restore, build, xUnit tests with Cobertura coverage, 12-case agent eval suite, live MCP stdio `initialize` handshake verification, artifact upload, and Docker image build.
+- **GitHub Actions** (`.github/workflows/ci.yml`): Cross-platform (`ubuntu-latest` + `windows-latest`) restore, build, xUnit tests with Cobertura coverage (`>= 70%` gate on Ubuntu), 12-case agent eval suite, live MCP stdio `initialize` handshake verification, artifact upload, and multi-stage Docker build (with pre-warmed NuGet cache) + live container smoke tests.
+- **Full specification**: See [docs/CodeGenNetta-Agentic-Specification.md](docs/CodeGenNetta-Agentic-Specification.md) and [docs/CodeGenNetta-Agentic-Specification.pdf](docs/CodeGenNetta-Agentic-Specification.pdf).

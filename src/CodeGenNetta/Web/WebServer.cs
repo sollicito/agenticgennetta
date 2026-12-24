@@ -115,7 +115,7 @@ public static class WebServer
             ctx.Response.Headers["X-Frame-Options"] = "DENY";
             ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
             ctx.Response.Headers["Content-Security-Policy"] =
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;";
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:;";
 
             if (!string.IsNullOrWhiteSpace(apiToken) &&
                 (ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/mcp")))
@@ -144,6 +144,9 @@ public static class WebServer
             ctx.Response.Headers["Cache-Control"] = "no-store";
             return Results.Content(DashboardHtml.Content, "text/html; charset=utf-8");
         });
+
+        app.MapGet("/api/spec/md", () => ServeSpecFile("CodeGenNetta-Agentic-Specification.md", "text/markdown; charset=utf-8"));
+        app.MapGet("/api/spec/pdf", () => ServeSpecFile("CodeGenNetta-Agentic-Specification.pdf", "application/pdf"));
 
         app.MapGet("/api/status", async (CancellationToken token) =>
         {
@@ -686,6 +689,25 @@ public static class WebServer
         {
             // Best-effort cleanup of ephemeral in-memory tmpfs files
         }
+    }
+
+    private static IResult ServeSpecFile(string fileName, string contentType)
+    {
+        string[] candidates =
+        [
+            Path.Combine(AppContext.BaseDirectory, "docs", fileName),
+            Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "docs", fileName))
+        ];
+
+        foreach (string path in candidates)
+        {
+            if (File.Exists(path))
+            {
+                return Results.File(path, contentType, fileDownloadName: fileName);
+            }
+        }
+
+        return Results.NotFound(new { error = $"Specification file '{fileName}' is not bundled in this deployment." });
     }
 
     private static int ResolvePort(int? portArg, Func<string, string?> env)

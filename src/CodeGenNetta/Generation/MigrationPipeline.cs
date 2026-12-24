@@ -369,7 +369,7 @@ public sealed class MigrationPipeline
         return await _processRunner.RunAsync("dotnet", args, request.OutputDirectory, ct: ct);
     }
 
-    private Task<ProcessResult> RunProjectBuildAsync(MigrationRequest request, CancellationToken ct) =>
+    public Task<ProcessResult> RunProjectBuildAsync(MigrationRequest request, CancellationToken ct = default) =>
         _processRunner.RunAsync(
             "dotnet",
             ["build", $"{request.SolutionName}.csproj", "--nologo", "--disable-build-servers", "-p:UseSharedCompilation=false"],

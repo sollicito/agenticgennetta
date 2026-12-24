@@ -31,6 +31,8 @@
 
   <ItemGroup>
     <None Include="..\..\appsettings.json" Link="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\docs\CodeGenNetta-Agentic-Specification.md" Link="docs\CodeGenNetta-Agentic-Specification.md" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\docs\CodeGenNetta-Agentic-Specification.md')" />
+    <None Include="..\..\docs\CodeGenNetta-Agentic-Specification.pdf" Link="docs\CodeGenNetta-Agentic-Specification.pdf" CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\..\docs\CodeGenNetta-Agentic-Specification.pdf')" />
   </ItemGroup>
 
 </Project>
