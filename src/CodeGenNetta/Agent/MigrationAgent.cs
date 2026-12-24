@@ -335,6 +335,7 @@ public sealed class MigrationAgent
         IReadOnlyList<ToolDefinition> toolDefs = _tools.GetDefinitions(role.AllowedTools);
         var consecutiveFailureCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         bool previousTurnHadFailure = false;
+        int consecutiveFailedTurns = 0;
         bool nudgeInjected = false;
 
         for (int turn = 1; turn <= maxTurns; turn++)
@@ -381,7 +382,6 @@ public sealed class MigrationAgent
             }
 
             bool hasActivePlan = toolCtx.ActivePlan is { Steps.Count: > 0 };
-            int maxConsecutiveFailures = consecutiveFailureCounts.Count == 0 ? 0 : consecutiveFailureCounts.Values.Max();
             int estimatedContextTokens = ContextManager.EstimateTokens(dynamicSystem, messages);
             int currentTokens;
             lock (counters.Sync) { currentTokens = counters.TotalTokens; }
@@ -395,7 +395,7 @@ public sealed class MigrationAgent
                 MaxContextTokens: _options.MaxContextTokens,
                 ToolCount: toolDefs.Count,
                 ScopedModelCount: toolCtx.ScopedModels.Count,
-                ConsecutiveFailures: maxConsecutiveFailures,
+                ConsecutiveFailures: consecutiveFailedTurns,
                 PreviousTurnHadFailure: previousTurnHadFailure,
                 TokensUsed: currentTokens,
                 MaxTokenBudget: _options.MaxTokenBudget,
@@ -466,6 +466,7 @@ public sealed class MigrationAgent
             List<(ToolCall Call, ToolResult Result, double DurationMs)> results =
                 await DispatchToolCallsAsync(response.ToolCalls, toolCtx, gate, role.AllowedTools, ct);
             previousTurnHadFailure = results.Any(r => !r.Result.Success);
+            consecutiveFailedTurns = previousTurnHadFailure ? consecutiveFailedTurns + 1 : 0;
 
             bool stuckTriggered = false;
             string? stuckSignature = null;
