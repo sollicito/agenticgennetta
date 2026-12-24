@@ -343,7 +343,7 @@ public sealed class MigrationAgent
             try
             {
                 response = await CallLlmWithSpanAsync(
-                    new LlmRequest(dynamicSystem, messages, toolDefs, role.Temperature),
+                    new LlmRequest(dynamicSystem, [.. messages], toolDefs, role.Temperature),
                     role.Name,
                     toolCtx.RunId,
                     counters,
@@ -357,7 +357,8 @@ public sealed class MigrationAgent
                 return ("failed", "llm_error", err);
             }
 
-            var assistantMsg = ChatMessage.Assistant(response.Content, response.ToolCalls.ToList());
+            string safeAssistantContent = SecretRedactor.Redact(response.Content);
+            var assistantMsg = ChatMessage.Assistant(safeAssistantContent, response.ToolCalls.ToList());
             messages.Add(assistantMsg);
 
             if (persistCheckpoints)
@@ -367,7 +368,7 @@ public sealed class MigrationAgent
                     type = "assistant",
                     role = role.Name,
                     turn,
-                    content = response.Content,
+                    content = safeAssistantContent,
                     toolCalls = response.ToolCalls.Select(t => t.Name).ToArray(),
                     inputTokens = response.Usage.InputTokens,
                     outputTokens = response.Usage.OutputTokens
@@ -380,9 +381,9 @@ public sealed class MigrationAgent
                 {
                     await SaveCheckpointAsync(toolCtx, messages, rollingSummary, counters, ct);
                 }
-                string final = string.IsNullOrWhiteSpace(response.Content)
+                string final = string.IsNullOrWhiteSpace(safeAssistantContent)
                     ? "Completed without additional commentary."
-                    : response.Content;
+                    : safeAssistantContent;
                 return ("succeeded", "completed", final);
             }
 
