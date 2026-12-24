@@ -104,11 +104,11 @@ internal static class DashboardHtml
             .conn-preview .warn-text { color: var(--warn); display: block; margin-top: 3px; font-family: var(--sans); }
             .conn-preview .err-text { color: var(--err); display: block; margin-top: 3px; font-family: var(--sans); }
             .default-db-notice { margin-top: 6px; padding: 9px 13px; border-radius: 10px; border: 1px solid var(--warn-bd); background: var(--warn-bg); color: var(--warn); font-family: var(--sans); font-size: 0.82rem; line-height: 1.45; }
-            .app-footer { padding: 10px 24px 16px; text-align: right; }
-            .spec-dark-links { font-size: 0.72rem; color: #9aa0a6; opacity: 0.58; transition: opacity .2s ease; letter-spacing: .01em; }
-            .spec-dark-links:hover, .spec-dark-links:focus-within { opacity: 1; }
-            .spec-dark-links a { color: #80868b; text-decoration: none; padding: 2px 3px; border-radius: 4px; }
-            .spec-dark-links a:hover, .spec-dark-links a:focus-visible { color: #3c4043; text-decoration: underline; }
+            .app-footer { padding: 10px 24px 16px; text-align: right; background: var(--bg); }
+            .spec-dark-links { font-size: 0.72rem; color: var(--bg); letter-spacing: .01em; cursor: default; user-select: text; -webkit-user-select: text; }
+            .spec-dark-links a, .spec-dark-links a:visited, .spec-dark-links a:hover { color: var(--bg); text-decoration: none; padding: 2px 3px; border-radius: 4px; cursor: default; }
+            .spec-dark-links a:active, .spec-dark-links a:focus-visible { color: var(--text2); text-decoration: underline; outline: 1px solid var(--accent); cursor: pointer; }
+            .spec-dark-links::selection, .spec-dark-links *::selection { background: var(--accent); color: #ffffff; }
           </style>
         </head>
         <body>
@@ -289,9 +289,9 @@ internal static class DashboardHtml
           <footer class="app-footer" aria-label="Application specification">
             <span class="spec-dark-links">
               Spec:
-              <a href="/api/spec/md" download="CodeGenNetta-Agentic-Specification.md">MD</a>
+              <a href="/api/spec/md" download="CodeGenNetta-Agentic-Specification.md" draggable="false">MD</a>
               &middot;
-              <a href="/api/spec/pdf" download="CodeGenNetta-Agentic-Specification.pdf">PDF</a>
+              <a href="/api/spec/pdf" download="CodeGenNetta-Agentic-Specification.pdf" draggable="false">PDF</a>
             </span>
           </footer>
 
