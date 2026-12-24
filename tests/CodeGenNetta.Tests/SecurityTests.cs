@@ -58,7 +58,28 @@ public sealed class SecurityTests
     {
         string normalized = InputValidator.NormalizeConnectionString("  Server=HOST\\\\SQLEXPRESS;Initial Catalog=OrdersDb;Trusted_Connection=True;  ");
         normalized.Should().Be("Server=HOST\\SQLEXPRESS;Initial Catalog=OrdersDb;Trusted_Connection=True;");
+        InputValidator.ExtractServerName(normalized).Should().Be("HOST\\SQLEXPRESS");
         InputValidator.ExtractDatabaseName(normalized).Should().Be("OrdersDb");
+    }
+
+    [Fact]
+    public void InputValidator_ExtractsServerAndDatabase_IgnoringQuotedPasswordSemicolons()
+    {
+        string conn = """Server=my.sql.local,1433;User ID=sa;Password="p;Database=Fake;Server=Evil";Database="RealDb";""";
+        string normalized = InputValidator.NormalizeConnectionString(conn);
+
+        InputValidator.ExtractServerName(normalized).Should().Be("my.sql.local,1433");
+        InputValidator.ExtractDatabaseName(normalized).Should().Be("RealDb");
+    }
+
+    [Fact]
+    public void InputValidator_RejectsDuplicateDatabaseOrServerEntries()
+    {
+        Action dupDb = () => InputValidator.NormalizeConnectionString("Server=HostA;Database=OldDb;Database=NewDb;");
+        dupDb.Should().Throw<ArgumentException>().WithMessage("*multiple Database entries*");
+
+        Action dupServer = () => InputValidator.NormalizeConnectionString("Server=HostA;Data Source=HostB;Database=NewDb;");
+        dupServer.Should().Throw<ArgumentException>().WithMessage("*multiple Server entries*");
     }
 
     [Fact]

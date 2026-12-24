@@ -66,6 +66,14 @@ internal static class DashboardHtml
             .mem-item { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: #0f172a; }
             .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.86rem; border: 1px solid rgba(251,191,36,.4); background: rgba(251,191,36,.08); color: #fde68a; display: none; }
             .banner.show { display: block; }
+            .conn-row { display: flex; gap: 8px; align-items: stretch; }
+            .conn-row input { flex: 1; font-family: var(--mono); font-size: 0.84rem; }
+            .conn-row input.masked { -webkit-text-security: disc; }
+            .conn-row .btn { white-space: nowrap; padding: 8px 12px; font-size: 0.82rem; }
+            .conn-preview { margin-top: 6px; font-size: 0.8rem; color: var(--muted); font-family: var(--mono); }
+            .conn-preview strong { color: var(--text); }
+            .conn-preview .warn-text { color: var(--warn); display: block; margin-top: 2px; font-family: var(--sans); }
+            .conn-preview .err-text { color: var(--err); display: block; margin-top: 2px; font-family: var(--sans); }
           </style>
         </head>
         <body>
@@ -133,8 +141,13 @@ internal static class DashboardHtml
                   </div>
                 </div>
                 <div style="margin-top:12px">
-                  <label for="connStr">SQL Server Connection String <span class="muted">(optional in dry-run; never echoed or persisted)</span></label>
-                  <input id="connStr" type="password" placeholder="Server=...;Database=...;User ID=...;Password=...;TrustServerCertificate=True;" />
+                  <label for="connStr">SQL Server Connection String <span class="muted">(used verbatim for this run; passwords are masked and never persisted)</span></label>
+                  <div class="conn-row">
+                    <input id="connStr" name="cgn_sql_target" type="text" class="masked" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="Server=...;Database=...;User ID=...;Password=...;TrustServerCertificate=True;" />
+                    <button type="button" class="btn secondary" id="connToggleBtn">Show</button>
+                    <button type="button" class="btn secondary" id="connClearBtn">Clear</button>
+                  </div>
+                  <div id="connPreview" class="conn-preview"></div>
                 </div>
                 <div style="margin-top:12px">
                   <label for="goal">Custom Agent Goal <span class="muted">(optional, used in agent mode)</span></label>
@@ -253,8 +266,89 @@ internal static class DashboardHtml
               return data;
             }
 
+            let defaultConnectionConfigured = false;
+            const supportsTextSecurity = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc');
+            let connMasked = true;
+
+            function setConnMasked(masked) {
+              connMasked = masked;
+              const el = $('connStr');
+              if (supportsTextSecurity) {
+                el.type = 'text';
+                el.classList.toggle('masked', masked);
+              } else {
+                el.classList.remove('masked');
+                el.setAttribute('autocomplete', masked ? 'new-password' : 'off');
+                el.type = masked ? 'password' : 'text';
+              }
+              $('connToggleBtn').textContent = masked ? 'Show' : 'Hide';
+            }
+
+            function parseConnTarget(raw) {
+              const servers = [];
+              const databases = [];
+              let integratedAuth = false;
+              const re = /(?:^|;)\s*([^=;]+?)\s*=\s*("(?:""|[^"])*"|'(?:''|[^'])*'|[^;]*)/g;
+              let m;
+              while ((m = re.exec(raw)) !== null) {
+                const key = m[1].trim().replace(/\s+/g, ' ').toLowerCase();
+                let val = m[2].trim();
+                if (val.length >= 2 && val[0] === '"' && val[val.length - 1] === '"') val = val.slice(1, -1).replace(/""/g, '"');
+                else if (val.length >= 2 && val[0] === "'" && val[val.length - 1] === "'") val = val.slice(1, -1).replace(/''/g, "'");
+                if (!val) continue;
+                if (key === 'server' || key === 'data source' || key === 'addr' || key === 'address' || key === 'network address') {
+                  if (!servers.some(x => x.toLowerCase() === val.toLowerCase())) servers.push(val);
+                } else if (key === 'database' || key === 'initial catalog') {
+                  if (!databases.some(x => x.toLowerCase() === val.toLowerCase())) databases.push(val);
+                } else if (key === 'trusted_connection' || key === 'integrated security') {
+                  const lv = val.toLowerCase();
+                  if (lv === 'true' || lv === 'yes' || lv === 'sspi') integratedAuth = true;
+                }
+              }
+              return { servers, databases, integratedAuth };
+            }
+
+            function updateConnPreview() {
+              const raw = $('connStr').value.trim();
+              const out = $('connPreview');
+              if (!raw) {
+                out.innerHTML = defaultConnectionConfigured
+                  ? 'Blank &mdash; will use the server-configured <strong>CODEGENNETTA_CONNECTION_STRING</strong>.'
+                  : 'No connection string entered yet. Enter one for &ldquo;Run Migration&rdquo;, or click &ldquo;Run Sample Dry-Run&rdquo;.';
+                return;
+              }
+              const parsed = parseConnTarget(raw);
+              const server = parsed.servers.length ? parsed.servers[parsed.servers.length - 1] : '(not specified)';
+              const db = parsed.databases.length ? parsed.databases[parsed.databases.length - 1] : '(not specified)';
+              let html = `Will send &rarr; Server: <strong>${esc(server)}</strong> | Database: <strong>${esc(db)}</strong> <span class="muted">(${raw.length} chars; credentials hidden)</span>`;
+              if (parsed.databases.length > 1 || parsed.servers.length > 1) {
+                const details = [];
+                if (parsed.servers.length > 1) details.push('Servers: ' + parsed.servers.join(', '));
+                if (parsed.databases.length > 1) details.push('Databases: ' + parsed.databases.join(', '));
+                html += `<span class="err-text">Multiple entries detected (${esc(details.join('; '))}). Click Clear and paste a single connection string.</span>`;
+              } else {
+                const ls = server.toLowerCase();
+                const isLocal = ls === 'localhost' || ls.startsWith('localhost\\') || ls.startsWith('localhost,') || ls === '.' || ls.startsWith('.\\') || ls.startsWith('(local)') || ls.startsWith('(localdb)') || ls.startsWith('127.0.0.1') || ls.includes('\\sqlexpress');
+                if (isLocal || parsed.integratedAuth) {
+                  html += '<span class="warn-text">Note: local hosts, SQLEXPRESS, and Windows Auth (Trusted_Connection=True) cannot be reached from Cloud Run &mdash; fine for Dry Run, or use a network-reachable SQL Server with User ID / Password for a live run.</span>';
+                }
+              }
+              out.innerHTML = html;
+            }
+
+            $('connStr').addEventListener('input', updateConnPreview);
+            $('connStr').addEventListener('change', updateConnPreview);
+            $('connToggleBtn').onclick = () => setConnMasked(!connMasked);
+            $('connClearBtn').onclick = () => { $('connStr').value = ''; updateConnPreview(); $('connStr').focus(); };
+            window.addEventListener('pageshow', updateConnPreview);
+            setConnMasked(true);
+            updateConnPreview();
+            setTimeout(updateConnPreview, 250);
+
             async function loadStatus() {
               const s = await api('/api/status');
+              defaultConnectionConfigured = !!s.defaultConnectionConfigured;
+              updateConnPreview();
               $('versionPill').textContent = 'v' + s.version;
               $('statProvider').textContent = s.geminiConfigured || s.openAiConfigured ? `${s.provider} / ${s.model}` : 'Deterministic';
               $('statTools').textContent = s.toolCount;
@@ -289,12 +383,17 @@ internal static class DashboardHtml
               $('runOutputActions').innerHTML = '';
               $('runOutputPre').textContent = 'Executing migration run...';
               try {
+                const rawConn = $('connStr').value.trim();
+                if (!override && !rawConn && !defaultConnectionConfigured) {
+                  throw new Error("Enter a SQL Server connection string above, or click 'Run Sample Dry-Run'.");
+                }
                 const tables = $('tables').value.split(',').map(x => x.trim()).filter(Boolean);
                 const payload = override || {
                   mode: $('mode').value,
                   solutionName: $('solutionName').value.trim(),
                   compatibilityLevel: parseInt($('compat').value, 10),
-                  connectionString: $('connStr').value,
+                  connectionString: rawConn,
+                  useSample: false,
                   goal: $('goal').value.trim() || null,
                   dryRun: $('dryRun').checked,
                   fallbackToDeterministic: $('fallback').checked,
@@ -318,7 +417,7 @@ internal static class DashboardHtml
             }
 
             $('runBtn').onclick = () => startRun(null);
-            $('demoBtn').onclick = () => startRun({ mode: 'migrate', solutionName: 'NorthwindApp', compatibilityLevel: 120, dryRun: true });
+            $('demoBtn').onclick = () => startRun({ mode: 'migrate', solutionName: 'NorthwindApp', compatibilityLevel: 120, dryRun: true, useSample: true });
             $('doctorBtn').onclick = async () => {
               $('runOutputCard').style.display = 'block';
               $('runOutputTitle').textContent = 'Doctor Diagnostics';

@@ -35,7 +35,8 @@ public sealed record StartRunRequest(
     List<string>? Tables,
     int? MaxTurns,
     string? Provider,
-    string? Model);
+    string? Model,
+    bool? UseSample = null);
 
 public sealed record AddMemoryRequest(
     string? Category,
@@ -45,6 +46,9 @@ public sealed record AddMemoryRequest(
 
 public static class WebServer
 {
+    private const string SampleDryRunConnectionString =
+        "Server=localhost;Database=Northwind2014;Trusted_Connection=True;TrustServerCertificate=True;";
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -129,7 +133,11 @@ public static class WebServer
             utc = DateTimeOffset.UtcNow
         }));
 
-        app.MapGet("/", () => Results.Content(DashboardHtml.Content, "text/html; charset=utf-8"));
+        app.MapGet("/", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Content(DashboardHtml.Content, "text/html; charset=utf-8");
+        });
 
         app.MapGet("/api/status", async (CancellationToken token) =>
         {
@@ -151,6 +159,7 @@ public static class WebServer
                 geminiConfigured = hasGemini,
                 openAiConfigured = hasOpenAi,
                 otlpConfigured = hasOtlp,
+                defaultConnectionConfigured = !string.IsNullOrWhiteSpace(env("CODEGENNETTA_CONNECTION_STRING")),
                 apiTokenRequired = !string.IsNullOrWhiteSpace(apiToken),
                 mcpMutationsAllowed = mcpAllowMutations,
                 toolCount = tools.AllTools.Count,
@@ -287,13 +296,38 @@ public static class WebServer
                 return Results.BadRequest(new { error = "Mode must be 'agent' or 'migrate'." });
             }
 
-            string conn = string.IsNullOrWhiteSpace(payload.ConnectionString)
-                ? env("CODEGENNETTA_CONNECTION_STRING") ?? string.Empty
-                : payload.ConnectionString;
             bool dryRun = payload.DryRun ?? true;
-            if (string.IsNullOrWhiteSpace(conn) && dryRun)
+            bool useSample = payload.UseSample ?? false;
+            string? envConn = env("CODEGENNETTA_CONNECTION_STRING");
+            string conn;
+            string connectionSource;
+
+            if (!string.IsNullOrWhiteSpace(payload.ConnectionString))
             {
-                conn = "Server=localhost;Database=Northwind2014;Trusted_Connection=True;TrustServerCertificate=True;";
+                conn = payload.ConnectionString;
+                connectionSource = "request";
+            }
+            else if (useSample)
+            {
+                if (!dryRun)
+                {
+                    return Results.BadRequest(new { error = "The built-in sample connection string can only be used with Dry Run enabled." });
+                }
+
+                conn = SampleDryRunConnectionString;
+                connectionSource = "sample";
+            }
+            else if (!string.IsNullOrWhiteSpace(envConn))
+            {
+                conn = envConn;
+                connectionSource = "env";
+            }
+            else
+            {
+                return Results.BadRequest(new
+                {
+                    error = "A SQL Server connection string is required. Enter one in the box above, or click 'Run Sample Dry-Run'."
+                });
             }
 
             string solutionName = string.IsNullOrWhiteSpace(payload.SolutionName) ? "SampleApp" : payload.SolutionName.Trim();
@@ -319,6 +353,13 @@ public static class WebServer
             {
                 return Results.BadRequest(new { error = SecretRedactor.Redact(ex.Message) });
             }
+
+            var connectionTarget = new
+            {
+                source = connectionSource,
+                server = InputValidator.ExtractServerName(request.ConnectionString),
+                database = request.DatabaseName
+            };
 
             if (!await concurrencyGate.WaitAsync(TimeSpan.FromSeconds(5), token))
             {
@@ -360,6 +401,7 @@ public static class WebServer
                         return Results.Ok(new
                         {
                             report = agentRes.Report,
+                            connectionTarget,
                             finalMessage = agentRes.FinalMessage,
                             plan = agentRes.Plan,
                             downloadUrl = CanDownloadRun(runsGuard, fs, runId) ? $"/api/runs/{runId}/download" : null
@@ -380,6 +422,7 @@ public static class WebServer
                 return Results.Ok(new
                 {
                     report,
+                    connectionTarget,
                     finalMessage = report.Summary,
                     plan = (MigrationPlan?)null,
                     downloadUrl = CanDownloadRun(runsGuard, fs, runId) ? $"/api/runs/{runId}/download" : null

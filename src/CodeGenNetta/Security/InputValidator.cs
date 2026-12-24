@@ -26,8 +26,8 @@ public static partial class InputValidator
     [GeneratedRegex(@"^([A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_ ]*$", RegexOptions.Compiled)]
     private static partial Regex TableNameRegex();
 
-    [GeneratedRegex(@"(?i)(?:Database|Initial\s+Catalog)\s*=\s*([^;]+)", RegexOptions.Compiled)]
-    private static partial Regex DatabaseNameRegex();
+    [GeneratedRegex("""(?:^|;)\s*([^=;]+?)\s*=\s*("(?:""|[^"])*"|'(?:''|[^'])*'|[^;]*)""", RegexOptions.Compiled)]
+    private static partial Regex ConnectionPairRegex();
 
     public static void ValidateSolutionName(string name)
     {
@@ -82,12 +82,101 @@ public static partial class InputValidator
             throw new ArgumentException("Connection string must contain key=value pairs (e.g. Server=...;Database=...;).", nameof(connectionString));
         }
 
+        List<string> databases = GetDistinctConnectionValues(normalized, IsDatabaseKey);
+        if (databases.Count > 1)
+        {
+            throw new ArgumentException(
+                $"Connection string contains multiple Database entries ({string.Join(", ", databases)}). Clear the field and enter a single connection string.",
+                nameof(connectionString));
+        }
+
+        List<string> servers = GetDistinctConnectionValues(normalized, IsServerKey);
+        if (servers.Count > 1)
+        {
+            throw new ArgumentException(
+                $"Connection string contains multiple Server entries ({string.Join(", ", servers)}). Clear the field and enter a single connection string.",
+                nameof(connectionString));
+        }
+
         return normalized;
     }
 
-    public static string ExtractDatabaseName(string connectionString)
+    public static string ExtractDatabaseName(string connectionString) =>
+        ExtractLastConnectionValue(connectionString, IsDatabaseKey) ?? "unknown";
+
+    public static string ExtractServerName(string connectionString) =>
+        ExtractLastConnectionValue(connectionString, IsServerKey) ?? "unknown";
+
+    private static bool IsDatabaseKey(string normalizedKey) =>
+        normalizedKey.Equals("Database", StringComparison.OrdinalIgnoreCase) ||
+        normalizedKey.Equals("Initial Catalog", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsServerKey(string normalizedKey) =>
+        normalizedKey.Equals("Server", StringComparison.OrdinalIgnoreCase) ||
+        normalizedKey.Equals("Data Source", StringComparison.OrdinalIgnoreCase) ||
+        normalizedKey.Equals("Addr", StringComparison.OrdinalIgnoreCase) ||
+        normalizedKey.Equals("Address", StringComparison.OrdinalIgnoreCase) ||
+        normalizedKey.Equals("Network Address", StringComparison.OrdinalIgnoreCase);
+
+    private static List<string> GetDistinctConnectionValues(string connectionString, Func<string, bool> keyPredicate)
     {
-        Match match = DatabaseNameRegex().Match(connectionString);
-        return match.Success ? match.Groups[1].Value.Trim() : "unknown";
+        var values = new List<string>();
+        foreach ((string key, string value) in ParseConnectionPairs(connectionString))
+        {
+            if (keyPredicate(key) && !values.Contains(value, StringComparer.OrdinalIgnoreCase))
+            {
+                values.Add(value);
+            }
+        }
+
+        return values;
+    }
+
+    private static string? ExtractLastConnectionValue(string connectionString, Func<string, bool> keyPredicate)
+    {
+        string? last = null;
+        foreach ((string key, string value) in ParseConnectionPairs(connectionString))
+        {
+            if (keyPredicate(key))
+            {
+                last = value;
+            }
+        }
+
+        return last;
+    }
+
+    private static IEnumerable<(string Key, string Value)> ParseConnectionPairs(string connectionString)
+    {
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            yield break;
+        }
+
+        foreach (Match match in ConnectionPairRegex().Matches(connectionString))
+        {
+            string key = string.Join(' ', match.Groups[1].Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            string value = UnquoteConnectionValue(match.Groups[2].Value);
+            if (key.Length > 0 && value.Length > 0)
+            {
+                yield return (key, value);
+            }
+        }
+    }
+
+    private static string UnquoteConnectionValue(string raw)
+    {
+        string trimmed = raw.Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
+        {
+            return trimmed[1..^1].Replace("\"\"", "\"");
+        }
+
+        if (trimmed.Length >= 2 && trimmed[0] == '\'' && trimmed[^1] == '\'')
+        {
+            return trimmed[1..^1].Replace("''", "'");
+        }
+
+        return trimmed;
     }
 }
