@@ -186,6 +186,16 @@ public sealed class MigrationPipeline
             "--no-onconfiguring"
         };
 
+        if (request.UseDataAnnotations)
+        {
+            args.Add("--data-annotations");
+        }
+
+        if (request.UseDatabaseNames)
+        {
+            args.Add("--use-database-names");
+        }
+
         foreach (string table in request.Tables)
         {
             args.Add("--table");
@@ -240,6 +250,22 @@ public sealed class MigrationPipeline
             string? existingDev = _fileSystem.FileExists(devSettingsPath) ? await _fileSystem.ReadAllTextAsync(devSettingsPath, ct) : null;
             string updatedDev = Templates.MergeConnectionStringIntoJson(existingDev, request.ConnectionString);
             await _fileSystem.WriteAllTextAsync(devSettingsPath, updatedDev, ct);
+        }
+
+        string readmePath = Path.Combine(request.OutputDirectory, "README.md");
+        if (!_fileSystem.FileExists(readmePath))
+        {
+            string readme = Templates.BuildGeneratedReadme(
+                request.SolutionName,
+                request.ContextName,
+                request.CompatibilityLevel,
+                !request.SkipApi,
+                !request.SkipTests,
+                request.UseDataAnnotations,
+                request.UseDatabaseNames,
+                request.Tables,
+                ConnectionPlaceholder);
+            await _fileSystem.WriteAllTextAsync(readmePath, readme, ct);
         }
 
         return request.WriteDevConnectionString
@@ -423,6 +449,11 @@ public sealed class MigrationPipeline
 
             await RunStepAsync("analyze_models", async () =>
             {
+                if (request.DryRun)
+                {
+                    return "[dry-run] Skipped schema analysis (no database was queried or scaffolded).";
+                }
+
                 SchemaAnalysisReport analysis = await AnalyzeModelsAsync(request, ct);
                 scaffoldableModels = analysis.Entities.Select(e => e.Name).ToList();
                 warnings.AddRange(analysis.Warnings);

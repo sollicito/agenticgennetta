@@ -223,7 +223,7 @@ public static class MigrationTools
 
         new DelegateTool(
             "enrich_models",
-            "Idempotently add [Display(Name = \"...\")] DataAnnotations to PascalCase scalar properties in all entity models.",
+            "Idempotently add [Display(Name = \"...\")] DataAnnotations to PascalCase scalar properties (emits *.Display.partial.cs for partial models so --force re-scaffolding preserves them).",
             ToolRiskLevel.Mutating,
             true,
             EmptyObjectSchema,

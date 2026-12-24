@@ -76,6 +76,12 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
 
         foreach (string file in files)
         {
+            string fileName = Path.GetFileName(file);
+            if (fileName.EndsWith(".partial.cs", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             string name = Path.GetFileNameWithoutExtension(file);
             bool isContext = name.Equals(contextName, StringComparison.OrdinalIgnoreCase);
             bool isViewModel = name.Equals("ErrorViewModel", StringComparison.OrdinalIgnoreCase);

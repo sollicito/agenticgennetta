@@ -361,7 +361,9 @@ public static class Program
             parsed.DryRun,
             parsed.Force,
             parsed.ResumeRunId,
-            parsed.Parallel ?? options.MaxParallelScaffolds);
+            parsed.Parallel ?? options.MaxParallelScaffolds,
+            parsed.UseDataAnnotations,
+            parsed.UseDatabaseNames);
 
     private static async Task PrintReportAsync(RunReport report, TextWriter stdout, TextWriter stderr)
     {

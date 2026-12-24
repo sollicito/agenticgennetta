@@ -46,7 +46,8 @@ public sealed class MigrationPipelineTests : IDisposable
         MigrationRequest req = MigrationRequest.CreateValidated("Server=.;Database=Shop;", "ShopApp", outDir, dryRun: true);
 
         RunReport report = await _pipeline.ExecuteAsync(req, "mig-dry");
-        report.Status.Should().BeOneOf("succeeded", "succeeded_with_warnings");
+        report.Status.Should().Be("succeeded");
+        report.Warnings.Should().BeEmpty();
         _proc.Verify(p => p.RunAsync(It.IsAny<string>(), It.IsAny<IReadOnlyList<string>>(), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Never);
         Directory.Exists(outDir).Should().BeFalse();
     }
@@ -109,6 +110,14 @@ public sealed class MigrationPipelineTests : IDisposable
         (await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "appsettings.json"))).Should().NotContain("SuperSecretPassword");
         _fs.FileExists(Path.Combine(req.ProjectPath, "appsettings.Development.json")).Should().BeFalse();
 
+        // Verify generated README includes user-secrets guidance and no secrets
+        string readmePath = Path.Combine(outDir, "README.md");
+        _fs.FileExists(readmePath).Should().BeTrue();
+        string readme = await _fs.ReadAllTextAsync(readmePath);
+        readme.Should().Contain("dotnet user-secrets");
+        readme.Should().Contain("UseCompatibilityLevel(120)");
+        readme.Should().NotContain("SuperSecretPassword");
+
         // Verify template UnitTest1.cs removed and ProductControllerTests.cs uses real InMemory DbContext
         _fs.FileExists(Path.Combine(req.TestProjectPath, "UnitTest1.cs")).Should().BeFalse();
         string genTest = await _fs.ReadAllTextAsync(Path.Combine(req.TestProjectPath, "ProductControllerTests.cs"));
@@ -118,6 +127,32 @@ public sealed class MigrationPipelineTests : IDisposable
         MigrationRequest resumedReq = req with { ResumeRunId = "mig-1" };
         RunReport resumed = await _pipeline.ExecuteAsync(resumedReq, "mig-1");
         resumed.Steps.Should().OnlyContain(s => s.Status == "skipped");
+    }
+
+    [Fact]
+    public async Task ScaffoldDbContextAsync_ForwardsDataAnnotationsAndUseDatabaseNamesFlags()
+    {
+        string outDir = Path.Combine(_tempDir, "flags");
+        MigrationRequest req = MigrationRequest.CreateValidated(
+            "Server=.;Database=ProductsDB;",
+            "ProductsDBApp",
+            outDir,
+            useDataAnnotations: true,
+            useDatabaseNames: true,
+            force: true);
+
+        await _pipeline.ScaffoldDbContextAsync(req);
+
+        _proc.Verify(p => p.RunAsync(
+            "dotnet",
+            It.Is<IReadOnlyList<string>>(a =>
+                a.Contains("scaffold") &&
+                a.Contains("--data-annotations") &&
+                a.Contains("--use-database-names") &&
+                a.Contains("--no-onconfiguring")),
+            req.ProjectPath,
+            It.IsAny<TimeSpan?>(),
+            It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]

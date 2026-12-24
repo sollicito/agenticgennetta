@@ -83,6 +83,17 @@ public sealed class SecurityTests
     }
 
     [Fact]
+    public void InputValidator_SuggestSolutionName_DerivesValidIdentifiers()
+    {
+        InputValidator.SuggestSolutionName("ProductsDB").Should().Be("ProductsDBApp");
+        InputValidator.SuggestSolutionName("my-orders.db").Should().Be("MyOrdersDbApp");
+        InputValidator.SuggestSolutionName("123shop").Should().Be("Db123shopApp");
+        InputValidator.SuggestSolutionName("ShopApp").Should().Be("ShopApp");
+        InputValidator.SuggestSolutionName("unknown").Should().Be("GeneratedApp");
+        InputValidator.SuggestSolutionName("   ").Should().Be("GeneratedApp");
+    }
+
+    [Fact]
     public void InputValidator_RejectsNewlineInConnectionString()
     {
         Action act = () => InputValidator.NormalizeConnectionString("Server=.;\nDatabase=Bad");

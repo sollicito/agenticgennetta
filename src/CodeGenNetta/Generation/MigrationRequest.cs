@@ -11,6 +11,8 @@ public sealed record MigrationRequest
     public IReadOnlyList<string> Tables { get; init; } = [];
     public bool SkipApi { get; init; }
     public bool SkipTests { get; init; }
+    public bool UseDataAnnotations { get; init; }
+    public bool UseDatabaseNames { get; init; }
     public bool WriteDevConnectionString { get; init; }
     public bool DryRun { get; init; }
     public bool Force { get; init; }
@@ -36,7 +38,9 @@ public sealed record MigrationRequest
         bool dryRun = false,
         bool force = false,
         string? resumeRunId = null,
-        int maxParallelScaffolds = 1)
+        int maxParallelScaffolds = 1,
+        bool useDataAnnotations = false,
+        bool useDatabaseNames = false)
     {
         string normalizedConn = InputValidator.NormalizeConnectionString(connectionString);
         InputValidator.ValidateSolutionName(solutionName);
@@ -62,6 +66,8 @@ public sealed record MigrationRequest
             Tables = tableList,
             SkipApi = skipApi,
             SkipTests = skipTests,
+            UseDataAnnotations = useDataAnnotations,
+            UseDatabaseNames = useDatabaseNames,
             WriteDevConnectionString = writeDevConnectionString,
             DryRun = dryRun,
             Force = force,

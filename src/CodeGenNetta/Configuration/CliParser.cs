@@ -45,6 +45,8 @@ public sealed record CliParseResult
     public bool AutoApprove { get; set; }
     public bool SkipTests { get; set; }
     public bool SkipApi { get; set; }
+    public bool UseDataAnnotations { get; set; }
+    public bool UseDatabaseNames { get; set; }
     public bool WriteDevConnectionString { get; set; }
     public bool FallbackToDeterministic { get; set; }
     public bool Verbose { get; set; }
@@ -244,6 +246,12 @@ public static class CliParser
                 case "--skip-api":
                     result.SkipApi = true;
                     break;
+                case "--data-annotations":
+                    result.UseDataAnnotations = true;
+                    break;
+                case "--use-database-names":
+                    result.UseDatabaseNames = true;
+                    break;
                 case "--write-dev-connection-string":
                     result.WriteDevConnectionString = true;
                     break;
@@ -340,6 +348,8 @@ public static class CliParser
           --tables <a,b,c>            Comma-separated subset of tables to scaffold
           --skip-api                  Skip REST API controllers and Swagger wiring
           --skip-tests                Skip generating the xUnit test project
+          --data-annotations          Pass --data-annotations to EF Core scaffold
+          --use-database-names        Pass --use-database-names to EF Core scaffold
           --write-dev-connection-string
                                       Write connection string into appsettings.Development.json
                                       (default stores a placeholder in appsettings.json)

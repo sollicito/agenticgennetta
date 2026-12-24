@@ -66,6 +66,7 @@ internal static class DashboardHtml
             .mem-item { border: 1px solid var(--border); border-radius: 8px; padding: 12px; margin-bottom: 10px; background: #0f172a; }
             .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.86rem; border: 1px solid rgba(251,191,36,.4); background: rgba(251,191,36,.08); color: #fde68a; display: none; }
             .banner.show { display: block; }
+            .banner.ok { border-color: rgba(52,211,153,.4); background: rgba(52,211,153,.08); color: #a7f3d0; }
             .conn-row { display: flex; gap: 8px; align-items: stretch; }
             .conn-row input { flex: 1; font-family: var(--mono); font-size: 0.84rem; }
             .conn-row input.masked { -webkit-text-security: disc; }
@@ -122,8 +123,8 @@ internal static class DashboardHtml
                     </select>
                   </div>
                   <div>
-                    <label for="solutionName">Output Solution Name</label>
-                    <input id="solutionName" value="NorthwindApp" placeholder="e.g. ContosoShop" />
+                    <label for="solutionName">Output Solution Name <span class="muted">(auto-filled from database)</span></label>
+                    <input id="solutionName" value="" placeholder="e.g. ProductsDBApp" />
                   </div>
                   <div>
                     <label for="compat">SQL Server Compatibility Level</label>
@@ -154,7 +155,9 @@ internal static class DashboardHtml
                   <input id="goal" placeholder="Migrate SQL Server 2014 schema to .NET 8 MVC + REST API + InMemory tests" />
                 </div>
                 <div class="checks">
-                  <label><input type="checkbox" id="dryRun" checked /> Dry Run (safe simulation)</label>
+                  <label><input type="checkbox" id="dryRun" /> Dry Run (simulate without connecting)</label>
+                  <label title="Adds [Required], [StringLength], and [Key] attributes to scaffolded models for client-side validation"><input type="checkbox" id="useDataAnnotations" /> Data Annotations</label>
+                  <label title="Keep exact SQL table and column names instead of PascalCase"><input type="checkbox" id="useDatabaseNames" /> Preserve DB Names</label>
                   <label><input type="checkbox" id="fallback" checked /> Fallback to deterministic if no API key</label>
                   <label><input type="checkbox" id="skipApi" /> Skip REST API / Swagger</label>
                   <label><input type="checkbox" id="skipTests" /> Skip xUnit tests</label>
@@ -171,6 +174,7 @@ internal static class DashboardHtml
                   <h2 id="runOutputTitle">Result</h2>
                   <div class="actions" style="margin:0" id="runOutputActions"></div>
                 </div>
+                <div id="runOutputNote" class="banner" style="margin:10px 0"></div>
                 <pre id="runOutputPre"></pre>
               </div>
             </section>
@@ -267,8 +271,20 @@ internal static class DashboardHtml
             }
 
             let defaultConnectionConfigured = false;
+            let solutionNameEdited = false;
             const supportsTextSecurity = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc');
             let connMasked = true;
+
+            function suggestSolutionName(dbName) {
+              if (!dbName || dbName.toLowerCase() === 'unknown') return '';
+              const parts = dbName.trim().split(/[^A-Za-z0-9]+/).filter(Boolean);
+              if (!parts.length) return '';
+              let name = parts.map(p => p[0].toUpperCase() + p.slice(1)).join('');
+              if (/^\d/.test(name)) name = 'Db' + name;
+              if (name.length > 90) name = name.slice(0, 90);
+              if (!(name.length > 3 && name.toLowerCase().endsWith('app'))) name += 'App';
+              return name;
+            }
 
             function setConnMasked(masked) {
               connMasked = masked;
@@ -312,6 +328,7 @@ internal static class DashboardHtml
               const raw = $('connStr').value.trim();
               const out = $('connPreview');
               if (!raw) {
+                if (!solutionNameEdited) $('solutionName').value = '';
                 out.innerHTML = defaultConnectionConfigured
                   ? 'Blank &mdash; will use the server-configured <strong>CODEGENNETTA_CONNECTION_STRING</strong>.'
                   : 'No connection string entered yet. Enter one for &ldquo;Run Migration&rdquo;, or click &ldquo;Run Sample Dry-Run&rdquo;.';
@@ -320,6 +337,9 @@ internal static class DashboardHtml
               const parsed = parseConnTarget(raw);
               const server = parsed.servers.length ? parsed.servers[parsed.servers.length - 1] : '(not specified)';
               const db = parsed.databases.length ? parsed.databases[parsed.databases.length - 1] : '(not specified)';
+              if (!solutionNameEdited && parsed.databases.length === 1) {
+                $('solutionName').value = suggestSolutionName(parsed.databases[0]);
+              }
               let html = `Will send &rarr; Server: <strong>${esc(server)}</strong> | Database: <strong>${esc(db)}</strong> <span class="muted">(${raw.length} chars; credentials hidden)</span>`;
               if (parsed.databases.length > 1 || parsed.servers.length > 1) {
                 const details = [];
@@ -336,6 +356,7 @@ internal static class DashboardHtml
               out.innerHTML = html;
             }
 
+            $('solutionName').addEventListener('input', () => { solutionNameEdited = $('solutionName').value.trim().length > 0; });
             $('connStr').addEventListener('input', updateConnPreview);
             $('connStr').addEventListener('change', updateConnPreview);
             $('connToggleBtn').onclick = () => setConnMasked(!connMasked);
@@ -381,6 +402,8 @@ internal static class DashboardHtml
               $('runOutputCard').style.display = 'block';
               $('runOutputTitle').textContent = 'Running...';
               $('runOutputActions').innerHTML = '';
+              $('runOutputNote').className = 'banner';
+              $('runOutputNote').textContent = '';
               $('runOutputPre').textContent = 'Executing migration run...';
               try {
                 const rawConn = $('connStr').value.trim();
@@ -396,6 +419,8 @@ internal static class DashboardHtml
                   useSample: false,
                   goal: $('goal').value.trim() || null,
                   dryRun: $('dryRun').checked,
+                  useDataAnnotations: $('useDataAnnotations').checked,
+                  useDatabaseNames: $('useDatabaseNames').checked,
                   fallbackToDeterministic: $('fallback').checked,
                   skipApi: $('skipApi').checked,
                   skipTests: $('skipTests').checked,
@@ -404,8 +429,24 @@ internal static class DashboardHtml
                 const res = await api('/api/runs', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(payload) });
                 $('runOutputTitle').textContent = `Run ${res.report.runId} — ${res.report.status}`;
                 const actions = [`<button class="btn secondary" onclick="viewTrace('${esc(res.report.runId)}', true)">View Trace</button>`];
-                if (res.downloadUrl) actions.push(`<a class="btn ok" href="${esc(res.downloadUrl)}" style="text-decoration:none">Download .zip</a>`);
+                const failed = res.report && res.report.status === 'failed';
+                if (res.downloadUrl) {
+                  actions.push(failed
+                    ? `<a class="btn secondary" href="${esc(res.downloadUrl)}" style="text-decoration:none">Download Partial .zip</a>`
+                    : `<a class="btn ok" href="${esc(res.downloadUrl)}" style="text-decoration:none">Download .zip</a>`);
+                }
                 $('runOutputActions').innerHTML = actions.join('');
+                const note = $('runOutputNote');
+                if (res.dryRun || payload.dryRun) {
+                  note.className = 'banner show';
+                  note.textContent = 'Dry run only — no database connection was opened and no files were generated. Uncheck "Dry Run" and click "Run Migration" to read your schema and generate the downloadable .zip.';
+                } else if (failed) {
+                  note.className = 'banner show';
+                  note.textContent = 'Migration failed before finishing. Inspect the error below (for Cloud Run, make sure your SQL Server is network-reachable and uses SQL authentication).';
+                } else if (res.downloadUrl) {
+                  note.className = 'banner ok show';
+                  note.textContent = `Generated ${res.report.outputName} from database "${res.report.database}". Click "Download .zip" and follow its README.md to configure your connection string and run it.`;
+                }
                 $('runOutputPre').textContent = JSON.stringify(res, null, 2);
                 loadStatus();
               } catch (e) {
@@ -422,6 +463,8 @@ internal static class DashboardHtml
               $('runOutputCard').style.display = 'block';
               $('runOutputTitle').textContent = 'Doctor Diagnostics';
               $('runOutputActions').innerHTML = '';
+              $('runOutputNote').className = 'banner';
+              $('runOutputNote').textContent = '';
               $('runOutputPre').textContent = 'Checking dotnet SDK, dotnet-ef, and dotnet-aspnet-codegenerator...';
               try {
                 const d = await api('/api/doctor');

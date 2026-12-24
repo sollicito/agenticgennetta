@@ -36,7 +36,9 @@ public sealed record StartRunRequest(
     int? MaxTurns,
     string? Provider,
     string? Model,
-    bool? UseSample = null);
+    bool? UseSample = null,
+    bool? UseDataAnnotations = null,
+    bool? UseDatabaseNames = null);
 
 public sealed record AddMemoryRequest(
     string? Category,
@@ -330,7 +332,9 @@ public static class WebServer
                 });
             }
 
-            string solutionName = string.IsNullOrWhiteSpace(payload.SolutionName) ? "SampleApp" : payload.SolutionName.Trim();
+            string solutionName = string.IsNullOrWhiteSpace(payload.SolutionName)
+                ? InputValidator.SuggestSolutionName(InputValidator.ExtractDatabaseName(conn))
+                : payload.SolutionName.Trim();
             string runId = $"{(mode == "agent" ? "run" : "mig")}-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}"[..28];
             string runOutputDir = runsGuard.ResolveSafePath(runId);
 
@@ -347,7 +351,9 @@ public static class WebServer
                     payload.SkipTests ?? false,
                     payload.WriteDevConnectionString ?? false,
                     dryRun,
-                    force: true);
+                    force: true,
+                    useDataAnnotations: payload.UseDataAnnotations ?? false,
+                    useDatabaseNames: payload.UseDatabaseNames ?? false);
             }
             catch (Exception ex) when (ex is ArgumentException)
             {
@@ -401,6 +407,7 @@ public static class WebServer
                         return Results.Ok(new
                         {
                             report = agentRes.Report,
+                            dryRun,
                             connectionTarget,
                             finalMessage = agentRes.FinalMessage,
                             plan = agentRes.Plan,
@@ -422,6 +429,7 @@ public static class WebServer
                 return Results.Ok(new
                 {
                     report,
+                    dryRun,
                     connectionTarget,
                     finalMessage = report.Summary,
                     plan = (MigrationPlan?)null,

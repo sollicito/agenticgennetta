@@ -29,6 +29,9 @@ public static partial class InputValidator
     [GeneratedRegex("""(?:^|;)\s*([^=;]+?)\s*=\s*("(?:""|[^"])*"|'(?:''|[^'])*'|[^;]*)""", RegexOptions.Compiled)]
     private static partial Regex ConnectionPairRegex();
 
+    [GeneratedRegex(@"[^A-Za-z0-9]+", RegexOptions.Compiled)]
+    private static partial Regex NonAlphanumericRegex();
+
     public static void ValidateSolutionName(string name)
     {
         if (string.IsNullOrWhiteSpace(name) || name.Length > 100 || !SolutionNameRegex().IsMatch(name))
@@ -106,6 +109,47 @@ public static partial class InputValidator
 
     public static string ExtractServerName(string connectionString) =>
         ExtractLastConnectionValue(connectionString, IsServerKey) ?? "unknown";
+
+    public static string SuggestSolutionName(string? databaseName)
+    {
+        if (string.IsNullOrWhiteSpace(databaseName) ||
+            databaseName.Equals("unknown", StringComparison.OrdinalIgnoreCase))
+        {
+            return "GeneratedApp";
+        }
+
+        string[] parts = NonAlphanumericRegex().Split(databaseName.Trim());
+        var sb = new System.Text.StringBuilder();
+        foreach (string part in parts)
+        {
+            if (part.Length == 0) continue;
+            sb.Append(char.ToUpperInvariant(part[0]));
+            if (part.Length > 1) sb.Append(part[1..]);
+        }
+
+        if (sb.Length == 0)
+        {
+            return "GeneratedApp";
+        }
+
+        if (char.IsDigit(sb[0]))
+        {
+            sb.Insert(0, "Db");
+        }
+
+        string candidate = sb.ToString();
+        if (candidate.Length > 90)
+        {
+            candidate = candidate[..90];
+        }
+
+        if (!(candidate.Length > 3 && candidate.EndsWith("App", StringComparison.OrdinalIgnoreCase)))
+        {
+            candidate += "App";
+        }
+
+        return CSharpKeywords.Contains(candidate) ? "GeneratedApp" : candidate;
+    }
 
     private static bool IsDatabaseKey(string normalizedKey) =>
         normalizedKey.Equals("Database", StringComparison.OrdinalIgnoreCase) ||
