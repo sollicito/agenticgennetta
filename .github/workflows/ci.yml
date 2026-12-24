@@ -124,22 +124,22 @@ jobs:
 
             echo ""
             echo "=== memory seed & search ==="
-            docker run --rm -v "$PWD/docker-state:/workspace/.codegennetta" codegennetta:ci memory seed
-            docker run --rm -v "$PWD/docker-state:/workspace/.codegennetta" codegennetta:ci memory search "OPENJSON"
+            docker run --rm -v "$PWD/docker-state:/tmp/.codegennetta" codegennetta:ci memory seed
+            docker run --rm -v "$PWD/docker-state:/tmp/.codegennetta" codegennetta:ci memory search "OPENJSON"
 
             echo ""
             echo "=== migrate --dry-run ==="
-            docker run --rm -v "$PWD/docker-state:/workspace/.codegennetta" codegennetta:ci migrate \
+            docker run --rm -v "$PWD/docker-state:/tmp/.codegennetta" codegennetta:ci migrate \
               "Server=localhost;Database=SampleDb;Trusted_Connection=True;TrustServerCertificate=True;" \
               --output SampleApp --dir /workspace/out --dry-run
 
             echo ""
             echo "=== history ==="
-            docker run --rm -v "$PWD/docker-state:/workspace/.codegennetta" codegennetta:ci history
+            docker run --rm -v "$PWD/docker-state:/tmp/.codegennetta" codegennetta:ci history
 
             echo ""
             echo "=== trace latest ==="
-            docker run --rm -v "$PWD/docker-state:/workspace/.codegennetta" codegennetta:ci trace latest
+            docker run --rm -v "$PWD/docker-state:/tmp/.codegennetta" codegennetta:ci trace latest
 
             echo ""
             echo "=== mcp initialize ==="
