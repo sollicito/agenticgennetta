@@ -1,0 +1,13 @@
+.git
+.github
+.vs
+.vscode
+.codegennetta
+**/bin
+**/obj
+TestResults
+out
+GeneratedApp*
+*.user
+*.suo
+*.log

@@ -1,0 +1,122 @@
+using CodeGenNetta.Generation;
+using CodeGenNetta.Infrastructure;
+using CodeGenNetta.Memory;
+using CodeGenNetta.Observability;
+using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+
+namespace CodeGenNetta.Tests;
+
+public sealed class MigrationPipelineTests : IDisposable
+{
+    private readonly string _tempDir = Path.Combine(Path.GetTempPath(), $"cgn_pipe_{Guid.NewGuid():N}");
+    private readonly FileSystem _fs = new();
+    private readonly Mock<IProcessRunner> _proc = new();
+    private readonly JsonMemoryStore _memory;
+    private readonly MigrationPipeline _pipeline;
+
+    public MigrationPipelineTests()
+    {
+        Directory.CreateDirectory(_tempDir);
+        _memory = new JsonMemoryStore(Path.Combine(_tempDir, ".state"), _fs);
+        _pipeline = new MigrationPipeline(
+            _proc.Object,
+            _fs,
+            new ModelEnricher(_fs),
+            new ModelAnalyzer(_fs),
+            _memory,
+            NullLogger<MigrationPipeline>.Instance,
+            maxRetries: 1);
+
+        _proc.Setup(p => p.RunAsync(It.IsAny<string>(), It.IsAny<IReadOnlyList<string>>(), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string cmd, IReadOnlyList<string> args, string _, TimeSpan? _, CancellationToken _) =>
+                new ProcessResult(0, "ok", string.Empty, TimeSpan.FromMilliseconds(5), false, $"{cmd} {string.Join(' ', args)}"));
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempDir)) Directory.Delete(_tempDir, recursive: true);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_DryRun_DoesNotInvokeDotnetOrWriteFiles()
+    {
+        string outDir = Path.Combine(_tempDir, "dry");
+        MigrationRequest req = MigrationRequest.CreateValidated("Server=.;Database=Shop;", "ShopApp", outDir, dryRun: true);
+
+        RunReport report = await _pipeline.ExecuteAsync(req, "mig-dry");
+        report.Status.Should().BeOneOf("succeeded", "succeeded_with_warnings");
+        _proc.Verify(p => p.RunAsync(It.IsAny<string>(), It.IsAny<IReadOnlyList<string>>(), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Never);
+        Directory.Exists(outDir).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_RejectsNonEmptyDirectoryWithoutForce()
+    {
+        string outDir = Path.Combine(_tempDir, "existing");
+        Directory.CreateDirectory(outDir);
+        await File.WriteAllTextAsync(Path.Combine(outDir, "keep.txt"), "data");
+
+        MigrationRequest req = MigrationRequest.CreateValidated("Server=.;Database=Shop;", "ShopApp", outDir, force: false);
+        RunReport report = await _pipeline.ExecuteAsync(req, "mig-block");
+        report.Status.Should().Be("failed");
+        report.Errors.Should().ContainSingle(e => e.Contains("not empty"));
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_AddsInMemoryPackage_SkipsKeyless_KeepsSecretsOutOfAppSettings_AndSupportsResume()
+    {
+        string outDir = Path.Combine(_tempDir, "out");
+        MigrationRequest req = MigrationRequest.CreateValidated(
+            "Server=.;Database=Shop;Password=SuperSecretPassword;",
+            "ShopApp",
+            outDir,
+            compatibilityLevel: 120,
+            writeDevConnectionString: false,
+            force: true);
+
+        // Pre-seed simulated MVC Program.cs, appsettings.json, and scaffolded models
+        _proc.Setup(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Contains("scaffold")), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await _fs.WriteAllTextAsync(Path.Combine(req.ProjectPath, "Program.cs"),
+                    "var builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddControllersWithViews();\nvar app = builder.Build();\napp.Run();\n");
+                await _fs.WriteAllTextAsync(Path.Combine(req.ProjectPath, "appsettings.json"), "{}\n");
+                await _fs.WriteAllTextAsync(Path.Combine(req.ModelsPath, "ShopAppContext.cs"),
+                    "public class ShopAppContext\n{\n    protected override void OnModelCreating(ModelBuilder modelBuilder)\n    {\n        modelBuilder.Entity<SalesView>(e => { e.HasNoKey(); });\n    }\n}\n");
+                await _fs.WriteAllTextAsync(Path.Combine(req.ModelsPath, "Product.cs"),
+                    "namespace ShopApp.Models;\npublic class Product\n{\n    public int Id { get; set; }\n    public string ProductName { get; set; } = \"\";\n}\n");
+                await _fs.WriteAllTextAsync(Path.Combine(req.ModelsPath, "SalesView.cs"),
+                    "namespace ShopApp.Models;\npublic class SalesView\n{\n    public int Total { get; set; }\n}\n");
+                await _fs.WriteAllTextAsync(Path.Combine(req.TestProjectPath, "UnitTest1.cs"), "// template");
+                return new ProcessResult(0, "scaffolded", "", TimeSpan.FromMilliseconds(10), false, "dotnet ef");
+            });
+
+        RunReport report = await _pipeline.ExecuteAsync(req, "mig-1");
+        report.Status.Should().Be("succeeded_with_warnings");
+        report.Warnings.Should().Contain(w => w.Contains("SalesView"));
+
+        // Verify InMemory package installed for generated test project
+        _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Contains("Microsoft.EntityFrameworkCore.InMemory")), req.TestProjectPath, It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Once);
+
+        // Verify keyless model was NOT passed to aspnet-codegenerator
+        _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Contains("SalesViewController")), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Never);
+        _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Contains("ProductController")), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Once);
+
+        // Verify no secret leaked into Program.cs or appsettings.json
+        (await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "Program.cs"))).Should().NotContain("SuperSecretPassword");
+        (await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "appsettings.json"))).Should().NotContain("SuperSecretPassword");
+        _fs.FileExists(Path.Combine(req.ProjectPath, "appsettings.Development.json")).Should().BeFalse();
+
+        // Verify template UnitTest1.cs removed and ProductControllerTests.cs uses real InMemory DbContext
+        _fs.FileExists(Path.Combine(req.TestProjectPath, "UnitTest1.cs")).Should().BeFalse();
+        string genTest = await _fs.ReadAllTextAsync(Path.Combine(req.TestProjectPath, "ProductControllerTests.cs"));
+        genTest.Should().Contain("new ShopAppContext(options)");
+
+        // Resume run skips already-completed steps
+        MigrationRequest resumedReq = req with { ResumeRunId = "mig-1" };
+        RunReport resumed = await _pipeline.ExecuteAsync(resumedReq, "mig-1");
+        resumed.Steps.Should().OnlyContain(s => s.Status == "skipped");
+    }
+}

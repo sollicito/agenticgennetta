@@ -1,0 +1,16 @@
+{
+  "profiles": {
+    "CodeGenNetta Doctor": {
+      "commandName": "Project",
+      "commandLineArgs": "doctor"
+    },
+    "CodeGenNetta Migrate (Dry Run)": {
+      "commandName": "Project",
+      "commandLineArgs": "migrate \"Server=localhost;Database=SampleDb;Trusted_Connection=True;TrustServerCertificate=True;\" --output SampleApp --dir ./out --dry-run"
+    },
+    "CodeGenNetta MCP Server": {
+      "commandName": "Project",
+      "commandLineArgs": "mcp"
+    }
+  }
+}

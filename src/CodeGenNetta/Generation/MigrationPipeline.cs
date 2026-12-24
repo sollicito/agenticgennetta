@@ -1,0 +1,576 @@
+using System.Diagnostics;
+using CodeGenNetta.Infrastructure;
+using CodeGenNetta.Memory;
+using CodeGenNetta.Observability;
+using CodeGenNetta.Security;
+using Microsoft.Extensions.Logging;
+
+namespace CodeGenNetta.Generation;
+
+public sealed record ToolCheckItem(string Name, bool Installed, string Detail);
+
+public sealed record PrerequisiteReport(bool AllReady, IReadOnlyList<ToolCheckItem> Checks);
+
+public sealed class MigrationPipeline
+{
+    public const string ConnectionPlaceholder = "Server=localhost;Database=YOUR_DATABASE;Trusted_Connection=True;TrustServerCertificate=True;";
+
+    private readonly IProcessRunner _processRunner;
+    private readonly IFileSystem _fileSystem;
+    private readonly IModelEnricher _modelEnricher;
+    private readonly IModelAnalyzer _modelAnalyzer;
+    private readonly IMemoryStore _memoryStore;
+    private readonly ILogger<MigrationPipeline> _logger;
+    private readonly int _maxRetries;
+
+    public MigrationPipeline(
+        IProcessRunner processRunner,
+        IFileSystem fileSystem,
+        IModelEnricher modelEnricher,
+        IModelAnalyzer modelAnalyzer,
+        IMemoryStore memoryStore,
+        ILogger<MigrationPipeline> logger,
+        int maxRetries = 2)
+    {
+        _processRunner = processRunner;
+        _fileSystem = fileSystem;
+        _modelEnricher = modelEnricher;
+        _modelAnalyzer = modelAnalyzer;
+        _memoryStore = memoryStore;
+        _logger = logger;
+        _maxRetries = Math.Max(0, maxRetries);
+    }
+
+    public async Task<PrerequisiteReport> CheckPrerequisitesAsync(string workingDirectory, CancellationToken ct = default)
+    {
+        string dir = _fileSystem.DirectoryExists(workingDirectory) ? workingDirectory : Directory.GetCurrentDirectory();
+        var checks = new List<ToolCheckItem>();
+
+        ProcessResult sdk = await _processRunner.RunAsync("dotnet", ["--version"], dir, TimeSpan.FromSeconds(15), ct);
+        checks.Add(new ToolCheckItem("dotnet", sdk.Success, sdk.Success ? sdk.StandardOutput.Trim() : sdk.StandardError));
+
+        ProcessResult ef = await _processRunner.RunAsync("dotnet", ["ef", "--version"], dir, TimeSpan.FromSeconds(15), ct);
+        checks.Add(new ToolCheckItem("dotnet-ef", ef.Success, ef.Success ? FirstNonEmptyLine(ef.StandardOutput) : "Not installed. Run 'dotnet tool restore' or 'dotnet tool install -g dotnet-ef --version 8.0.11'."));
+
+        ProcessResult codegen = await _processRunner.RunAsync("dotnet", ["aspnet-codegenerator", "--version"], dir, TimeSpan.FromSeconds(15), ct);
+        checks.Add(new ToolCheckItem("dotnet-aspnet-codegenerator", codegen.Success, codegen.Success ? FirstNonEmptyLine(codegen.StandardOutput) : "Not installed. Run 'dotnet tool restore' or 'dotnet tool install -g dotnet-aspnet-codegenerator --version 8.0.7'."));
+
+        return new PrerequisiteReport(checks.All(c => c.Installed), checks);
+    }
+
+    public async Task<string> CreateSolutionAndProjectsAsync(MigrationRequest request, CancellationToken ct = default)
+    {
+        EnsureDirectoryReady(request);
+        if (request.DryRun)
+        {
+            return $"[dry-run] Would create solution '{request.SolutionName}.sln', MVC project '{request.SolutionName}' (net8.0)" +
+                   (request.SkipTests ? "." : $", and xUnit project '{request.TestProjectName}'.");
+        }
+
+        _fileSystem.CreateDirectory(request.OutputDirectory);
+
+        await RunRequiredAsync("dotnet", ["new", "sln", "-n", request.SolutionName, "--force"], request.OutputDirectory, ct);
+        await RunRequiredAsync("dotnet", ["new", "mvc", "-n", request.SolutionName, "-f", "net8.0", "--force"], request.OutputDirectory, ct);
+
+        string slnFile = $"{request.SolutionName}.sln";
+        await RunRequiredAsync("dotnet", ["sln", slnFile, "add", request.SolutionName], request.OutputDirectory, ct);
+
+        if (!request.SkipTests)
+        {
+            await RunRequiredAsync("dotnet", ["new", "xunit", "-n", request.TestProjectName, "-f", "net8.0", "--force"], request.OutputDirectory, ct);
+            await RunRequiredAsync("dotnet", ["sln", slnFile, "add", request.TestProjectName], request.OutputDirectory, ct);
+            string relativeMainProj = Path.Combine("..", request.SolutionName, $"{request.SolutionName}.csproj");
+            await RunRequiredAsync("dotnet", ["add", $"{request.TestProjectName}.csproj", "reference", relativeMainProj], request.TestProjectPath, ct);
+        }
+
+        return $"Created solution '{slnFile}' and projects under '{request.OutputDirectory}'.";
+    }
+
+    public async Task<string> AddPackagesAsync(MigrationRequest request, CancellationToken ct = default)
+    {
+        var mainPackages = new List<(string Name, string Version)>
+        {
+            ("Microsoft.EntityFrameworkCore.SqlServer", "8.0.11"),
+            ("Microsoft.EntityFrameworkCore.Tools", "8.0.11"),
+            ("Microsoft.EntityFrameworkCore.Design", "8.0.11"),
+            ("Microsoft.VisualStudio.Web.CodeGeneration.Design", "8.0.7")
+        };
+        if (!request.SkipApi)
+        {
+            mainPackages.Add(("Swashbuckle.AspNetCore", "6.9.0"));
+        }
+
+        var testPackages = new List<(string Name, string Version)>
+        {
+            ("Microsoft.EntityFrameworkCore.InMemory", "8.0.11"),
+            ("Moq", "4.20.72"),
+            ("FluentAssertions", "6.12.2"),
+            ("Microsoft.AspNetCore.Mvc.Testing", "8.0.11")
+        };
+
+        if (request.DryRun)
+        {
+            return $"[dry-run] Would add {mainPackages.Count} packages to {request.SolutionName}" +
+                   (request.SkipTests ? "." : $" and {testPackages.Count} packages to {request.TestProjectName} (including EF Core InMemory).");
+        }
+
+        foreach ((string pkg, string ver) in mainPackages)
+        {
+            await RunRequiredWithRetryAsync("dotnet", ["add", "package", pkg, "--version", ver], request.ProjectPath, ct);
+        }
+
+        if (!request.SkipTests)
+        {
+            foreach ((string pkg, string ver) in testPackages)
+            {
+                await RunRequiredWithRetryAsync("dotnet", ["add", "package", pkg, "--version", ver], request.TestProjectPath, ct);
+            }
+        }
+
+        return $"Added {mainPackages.Count} main packages" + (request.SkipTests ? "." : $" and {testPackages.Count} test packages.");
+    }
+
+    public async Task<string> ScaffoldDbContextAsync(MigrationRequest request, CancellationToken ct = default)
+    {
+        var args = new List<string>
+        {
+            "ef", "dbcontext", "scaffold",
+            request.ConnectionString,
+            "Microsoft.EntityFrameworkCore.SqlServer",
+            "--output-dir", "Models",
+            "--context", request.ContextName,
+            "--force",
+            "--no-onconfiguring"
+        };
+
+        foreach (string table in request.Tables)
+        {
+            args.Add("--table");
+            args.Add(table);
+        }
+
+        if (request.DryRun)
+        {
+            return $"[dry-run] Would execute: {SecretRedactor.RedactArguments("dotnet", args)}";
+        }
+
+        await RunRequiredWithRetryAsync("dotnet", args, request.ProjectPath, ct);
+        return $"Scaffolded DbContext '{request.ContextName}' into '{request.ModelsPath}'.";
+    }
+
+    public async Task<EnrichmentReport> EnrichModelsAsync(MigrationRequest request, CancellationToken ct = default)
+    {
+        if (request.DryRun)
+        {
+            return new EnrichmentReport(0, 0, 0);
+        }
+        return await _modelEnricher.EnrichModelsAsync(request.ModelsPath, request.ContextName, ct);
+    }
+
+    public Task<SchemaAnalysisReport> AnalyzeModelsAsync(MigrationRequest request, CancellationToken ct = default) =>
+        _modelAnalyzer.AnalyzeAsync(request.ModelsPath, request.ContextName, ct);
+
+    public async Task<string> ConfigureProgramAndSettingsAsync(MigrationRequest request, CancellationToken ct = default)
+    {
+        if (request.DryRun)
+        {
+            return $"[dry-run] Would configure Program.cs with UseCompatibilityLevel({request.CompatibilityLevel}), appsettings.json placeholder, and Swagger={!request.SkipApi}.";
+        }
+
+        string programPath = Path.Combine(request.ProjectPath, "Program.cs");
+        if (_fileSystem.FileExists(programPath))
+        {
+            string existing = await _fileSystem.ReadAllTextAsync(programPath, ct);
+            string patched = Templates.PatchProgramCs(existing, request.SolutionName, request.ContextName, request.CompatibilityLevel, !request.SkipApi);
+            await _fileSystem.WriteAllTextAsync(programPath, patched, ct);
+        }
+
+        // Always keep appsettings.json free of real credentials
+        string appSettingsPath = Path.Combine(request.ProjectPath, "appsettings.json");
+        string? existingSettings = _fileSystem.FileExists(appSettingsPath) ? await _fileSystem.ReadAllTextAsync(appSettingsPath, ct) : null;
+        string updatedSettings = Templates.MergeConnectionStringIntoJson(existingSettings, ConnectionPlaceholder);
+        await _fileSystem.WriteAllTextAsync(appSettingsPath, updatedSettings, ct);
+
+        if (request.WriteDevConnectionString)
+        {
+            string devSettingsPath = Path.Combine(request.ProjectPath, "appsettings.Development.json");
+            string? existingDev = _fileSystem.FileExists(devSettingsPath) ? await _fileSystem.ReadAllTextAsync(devSettingsPath, ct) : null;
+            string updatedDev = Templates.MergeConnectionStringIntoJson(existingDev, request.ConnectionString);
+            await _fileSystem.WriteAllTextAsync(devSettingsPath, updatedDev, ct);
+        }
+
+        return request.WriteDevConnectionString
+            ? "Updated Program.cs, wrote placeholder to appsettings.json, and wrote connection string to appsettings.Development.json."
+            : "Updated Program.cs and wrote placeholder to appsettings.json (set ConnectionStrings__DefaultConnection or user-secrets before running).";
+    }
+
+    public async Task<ProcessResult> ScaffoldMvcControllerAsync(MigrationRequest request, string modelName, CancellationToken ct = default)
+    {
+        InputValidator.ValidateModelName(modelName);
+        string[] args =
+        [
+            "aspnet-codegenerator", "controller",
+            "-name", $"{modelName}Controller",
+            "-m", modelName,
+            "-dc", request.ContextName,
+            "--relativeFolderPath", "Controllers",
+            "--useDefaultLayout",
+            "--referenceScriptLibraries",
+            "-f"
+        ];
+
+        if (request.DryRun)
+        {
+            return new ProcessResult(0, $"[dry-run] Would scaffold MVC controller for {modelName}", string.Empty, TimeSpan.Zero, false, SecretRedactor.RedactArguments("dotnet", args));
+        }
+
+        return await _processRunner.RunAsync("dotnet", args, request.ProjectPath, ct: ct);
+    }
+
+    public async Task<ProcessResult> ScaffoldApiControllerAsync(MigrationRequest request, string modelName, CancellationToken ct = default)
+    {
+        InputValidator.ValidateModelName(modelName);
+        string[] args =
+        [
+            "aspnet-codegenerator", "controller",
+            "-name", $"{modelName}ApiController",
+            "-api", "-async",
+            "-m", modelName,
+            "-dc", request.ContextName,
+            "--relativeFolderPath", "Controllers/Api",
+            "-f"
+        ];
+
+        if (request.DryRun)
+        {
+            return new ProcessResult(0, $"[dry-run] Would scaffold API controller for {modelName}", string.Empty, TimeSpan.Zero, false, SecretRedactor.RedactArguments("dotnet", args));
+        }
+
+        return await _processRunner.RunAsync("dotnet", args, request.ProjectPath, ct: ct);
+    }
+
+    public async Task<string> UpdateLayoutAsync(MigrationRequest request, IReadOnlyList<string> models, CancellationToken ct = default)
+    {
+        if (request.DryRun)
+        {
+            return $"[dry-run] Would update _Layout.cshtml with {models.Count} entity navigation links.";
+        }
+
+        string layoutPath = Path.Combine(request.ProjectPath, "Views", "Shared", "_Layout.cshtml");
+        string html = Templates.BuildLayoutHtml(request.SolutionName, models, DateTime.UtcNow.Year, !request.SkipApi);
+        await _fileSystem.WriteAllTextAsync(layoutPath, html, ct);
+        return $"Updated '{layoutPath}' with {models.Count} entity links.";
+    }
+
+    public async Task<string> GenerateControllerTestsAsync(MigrationRequest request, IReadOnlyList<string> models, CancellationToken ct = default)
+    {
+        if (request.SkipTests)
+        {
+            return "Skipped controller test generation (--skip-tests).";
+        }
+        if (request.DryRun)
+        {
+            return $"[dry-run] Would generate {models.Count} InMemory controller test files in {request.TestProjectName}.";
+        }
+
+        string defaultUnitTest = Path.Combine(request.TestProjectPath, "UnitTest1.cs");
+        _fileSystem.DeleteFile(defaultUnitTest);
+
+        foreach (string model in models)
+        {
+            InputValidator.ValidateModelName(model);
+            string code = Templates.BuildControllerTest(request.SolutionName, request.ContextName, model);
+            await _fileSystem.WriteAllTextAsync(Path.Combine(request.TestProjectPath, $"{model}ControllerTests.cs"), code, ct);
+        }
+
+        return $"Generated {models.Count} controller test file(s) using EF Core InMemory.";
+    }
+
+    public async Task<ProcessResult> RunBuildAsync(MigrationRequest request, CancellationToken ct = default)
+    {
+        string[] args = ["build", $"{request.SolutionName}.sln", "--nologo"];
+        if (request.DryRun)
+        {
+            return new ProcessResult(0, "[dry-run] Would run dotnet build", string.Empty, TimeSpan.Zero, false, "dotnet build");
+        }
+        return await _processRunner.RunAsync("dotnet", args, request.OutputDirectory, ct: ct);
+    }
+
+    public async Task<ProcessResult> RunTestsAsync(MigrationRequest request, CancellationToken ct = default)
+    {
+        string[] args = ["test", $"{request.SolutionName}.sln", "--no-build", "--nologo"];
+        if (request.DryRun)
+        {
+            return new ProcessResult(0, "[dry-run] Would run dotnet test", string.Empty, TimeSpan.Zero, false, "dotnet test");
+        }
+        return await _processRunner.RunAsync("dotnet", args, request.OutputDirectory, ct: ct);
+    }
+
+    public async Task<RunReport> ExecuteAsync(MigrationRequest request, string runId, string? traceFile = null, CancellationToken ct = default)
+    {
+        DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+        var steps = new List<StepOutcome>();
+        var warnings = new List<string>();
+        var errors = new List<string>();
+
+        using Activity? rootSpan = Telemetry.ActivitySource.StartActivity("pipeline.migrate");
+        rootSpan?.SetTag("agent.run_id", runId);
+        rootSpan?.SetBaggage("agent.run_id", runId);
+        rootSpan?.SetTag("migration.solution", request.SolutionName);
+        rootSpan?.SetTag("migration.database", request.DatabaseName);
+        rootSpan?.SetTag("migration.dry_run", request.DryRun);
+
+        RunCheckpoint checkpoint = (request.ResumeRunId is not null
+            ? await _memoryStore.LoadCheckpointAsync(request.ResumeRunId, ct)
+            : null) ?? new RunCheckpoint
+            {
+                RunId = runId,
+                Mode = "migrate",
+                SolutionName = request.SolutionName,
+                OutputDirectory = request.OutputDirectory,
+                Database = request.DatabaseName
+            };
+
+        _logger.LogInformation(
+            "Starting deterministic migration {RunId} for database {Database} -> {SolutionName} (dryRun={DryRun})",
+            runId, request.DatabaseName, request.SolutionName, request.DryRun);
+
+        async Task RunStepAsync(string name, Func<Task<string>> action)
+        {
+            if (checkpoint.CompletedSteps.Contains(name))
+            {
+                _logger.LogInformation("Skipping already-completed step {Step} (resumed)", name);
+                steps.Add(new StepOutcome(name, "skipped", 0, "Resumed from checkpoint"));
+                return;
+            }
+
+            using Activity? span = Telemetry.ActivitySource.StartActivity($"pipeline.step.{name}");
+            span?.SetTag("agent.run_id", runId);
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                string detail = await action();
+                sw.Stop();
+                steps.Add(new StepOutcome(name, "ok", Math.Round(sw.Elapsed.TotalMilliseconds, 2), detail));
+                if (!request.DryRun)
+                {
+                    checkpoint.CompletedSteps.Add(name);
+                    await _memoryStore.SaveCheckpointAsync(checkpoint, ct);
+                }
+                _logger.LogInformation("Completed step {Step} in {DurationMs:F1}ms: {Detail}", name, sw.Elapsed.TotalMilliseconds, detail);
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                string msg = SecretRedactor.Redact(ex.Message);
+                span?.SetStatus(ActivityStatusCode.Error, msg);
+                steps.Add(new StepOutcome(name, "failed", Math.Round(sw.Elapsed.TotalMilliseconds, 2), msg));
+                errors.Add($"{name}: {msg}");
+                throw;
+            }
+        }
+
+        IReadOnlyList<string> scaffoldableModels = [];
+        string status = "succeeded";
+        try
+        {
+            await RunStepAsync("create_solution", () => CreateSolutionAndProjectsAsync(request, ct));
+            await RunStepAsync("add_packages", () => AddPackagesAsync(request, ct));
+            await RunStepAsync("scaffold_dbcontext", () => ScaffoldDbContextAsync(request, ct));
+
+            await RunStepAsync("analyze_models", async () =>
+            {
+                SchemaAnalysisReport analysis = await AnalyzeModelsAsync(request, ct);
+                scaffoldableModels = analysis.Entities.Select(e => e.Name).ToList();
+                warnings.AddRange(analysis.Warnings);
+                return $"Found {analysis.Entities.Count} keyed entity model(s) and {analysis.KeylessEntities.Count} keyless/unkeyed entity model(s).";
+            });
+
+            if (scaffoldableModels.Count == 0 && !request.DryRun && checkpoint.CompletedSteps.Contains("analyze_models"))
+            {
+                SchemaAnalysisReport reloaded = await AnalyzeModelsAsync(request, ct);
+                scaffoldableModels = reloaded.Entities.Select(e => e.Name).ToList();
+            }
+
+            await RunStepAsync("enrich_models", async () =>
+            {
+                EnrichmentReport enrich = await EnrichModelsAsync(request, ct);
+                return $"Scanned {enrich.FilesScanned} model(s), modified {enrich.FilesModified}, added {enrich.AttributesAdded} [Display] attribute(s).";
+            });
+
+            await RunStepAsync("configure_program", () => ConfigureProgramAndSettingsAsync(request, ct));
+
+            await RunStepAsync("scaffold_mvc_controllers", async () =>
+                await ScaffoldControllersBatchAsync(request, scaffoldableModels, isApi: false, warnings, ct));
+
+            if (!request.SkipApi)
+            {
+                await RunStepAsync("scaffold_api_controllers", async () =>
+                    await ScaffoldControllersBatchAsync(request, scaffoldableModels, isApi: true, warnings, ct));
+            }
+
+            await RunStepAsync("update_layout", () => UpdateLayoutAsync(request, scaffoldableModels, ct));
+
+            if (!request.SkipTests)
+            {
+                await RunStepAsync("generate_tests", () => GenerateControllerTestsAsync(request, scaffoldableModels, ct));
+            }
+
+            await RunStepAsync("verify_build", async () =>
+            {
+                ProcessResult build = await RunBuildAsync(request, ct);
+                if (!build.Success)
+                {
+                    throw new InvalidOperationException($"Generated solution failed to build (exit {build.ExitCode}): {build.CombinedOutput}");
+                }
+                return "Generated solution built cleanly.";
+            });
+
+            if (!request.SkipTests)
+            {
+                await RunStepAsync("verify_tests", async () =>
+                {
+                    ProcessResult test = await RunTestsAsync(request, ct);
+                    if (!test.Success)
+                    {
+                        warnings.Add($"Generated tests reported failures (exit {test.ExitCode}). Inspect output and run 'agent' mode to repair.");
+                        return $"Tests exited with code {test.ExitCode}.";
+                    }
+                    return "Generated tests passed.";
+                });
+            }
+        }
+        catch (Exception)
+        {
+            status = "failed";
+            rootSpan?.SetStatus(ActivityStatusCode.Error, errors.LastOrDefault());
+        }
+
+        if (status == "succeeded" && warnings.Count > 0)
+        {
+            status = "succeeded_with_warnings";
+        }
+
+        var report = new RunReport
+        {
+            RunId = runId,
+            Mode = "migrate",
+            Database = request.DatabaseName,
+            OutputName = request.SolutionName,
+            OutputDirectory = request.OutputDirectory,
+            Status = status,
+            StopReason = status == "failed" ? "step_failed" : "completed",
+            Summary = status == "failed"
+                ? $"Migration failed with {errors.Count} error(s)."
+                : $"Migration finished ({scaffoldableModels.Count} entity model(s), {warnings.Count} warning(s)).",
+            StartedAtUtc = startedAt,
+            CompletedAtUtc = DateTimeOffset.UtcNow,
+            TraceFile = traceFile,
+            Steps = steps,
+            Warnings = warnings,
+            Errors = errors
+        };
+
+        await _memoryStore.SaveReportAsync(report, ct);
+        return report;
+    }
+
+    private async Task<string> ScaffoldControllersBatchAsync(
+        MigrationRequest request,
+        IReadOnlyList<string> models,
+        bool isApi,
+        List<string> warnings,
+        CancellationToken ct)
+    {
+        if (models.Count == 0)
+        {
+            return "No keyed entities to scaffold.";
+        }
+
+        int succeeded = 0;
+        int failed = 0;
+        using var sem = new SemaphoreSlim(request.MaxParallelScaffolds);
+        var sync = new object();
+
+        IEnumerable<Task> tasks = models.Select(async model =>
+        {
+            await sem.WaitAsync(ct);
+            try
+            {
+                ProcessResult res = isApi
+                    ? await ScaffoldApiControllerAsync(request, model, ct)
+                    : await ScaffoldMvcControllerAsync(request, model, ct);
+                lock (sync)
+                {
+                    if (res.Success) succeeded++;
+                    else
+                    {
+                        failed++;
+                        warnings.Add($"Failed to scaffold {(isApi ? "API" : "MVC")} controller for '{model}': {FirstNonEmptyLine(res.CombinedOutput)}");
+                    }
+                }
+            }
+            finally
+            {
+                sem.Release();
+            }
+        });
+
+        await Task.WhenAll(tasks);
+        return $"Scaffolded {succeeded}/{models.Count} {(isApi ? "API" : "MVC")} controller(s)" + (failed > 0 ? $" ({failed} warning(s))." : ".");
+    }
+
+    private void EnsureDirectoryReady(MigrationRequest request)
+    {
+        if (_fileSystem.DirectoryExists(request.OutputDirectory) &&
+            !_fileSystem.IsDirectoryEmpty(request.OutputDirectory) &&
+            !request.Force &&
+            string.IsNullOrEmpty(request.ResumeRunId))
+        {
+            throw new InvalidOperationException(
+                $"Output directory '{request.OutputDirectory}' is not empty. Pass --force to overwrite or --resume <runId> to continue.");
+        }
+    }
+
+    private async Task RunRequiredAsync(string command, IReadOnlyList<string> args, string workingDir, CancellationToken ct)
+    {
+        ProcessResult result = await _processRunner.RunAsync(command, args, workingDir, ct: ct);
+        if (!result.Success)
+        {
+            throw new InvalidOperationException($"Command failed ({result.ExitCode}): {result.RedactedCommand}\n{result.CombinedOutput}");
+        }
+    }
+
+    private async Task RunRequiredWithRetryAsync(string command, IReadOnlyList<string> args, string workingDir, CancellationToken ct)
+    {
+        Exception? last = null;
+        for (int attempt = 0; attempt <= _maxRetries; attempt++)
+        {
+            try
+            {
+                await RunRequiredAsync(command, args, workingDir, ct);
+                return;
+            }
+            catch (Exception ex) when (attempt < _maxRetries && !ct.IsCancellationRequested && IsTransient(ex.Message))
+            {
+                last = ex;
+                TimeSpan delay = TimeSpan.FromMilliseconds(500 * Math.Pow(2, attempt));
+                _logger.LogWarning("Transient failure on attempt {Attempt}/{Max}; retrying in {DelayMs}ms: {Error}",
+                    attempt + 1, _maxRetries + 1, delay.TotalMilliseconds, FirstNonEmptyLine(ex.Message));
+                await Task.Delay(delay, ct);
+            }
+        }
+        throw last!;
+    }
+
+    private static bool IsTransient(string message) =>
+        message.Contains("NU1301", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("Unable to load the service index", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("timed out", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("429", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("503", StringComparison.OrdinalIgnoreCase) ||
+        message.Contains("temporarily unavailable", StringComparison.OrdinalIgnoreCase);
+
+    private static string FirstNonEmptyLine(string text) =>
+        text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault() ?? text;
+}

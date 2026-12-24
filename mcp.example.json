@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "codegennetta": {
+      "command": "dotnet",
+      "args": [
+        "run",
+        "--project",
+        "src/CodeGenNetta/CodeGenNetta.csproj",
+        "--",
+        "mcp",
+        "--dir",
+        "./out",
+        "--output",
+        "GeneratedApp"
+      ],
+      "env": {
+        "CODEGENNETTA_CONNECTION_STRING": "Server=localhost;Database=SampleDb;Trusted_Connection=True;TrustServerCertificate=True;"
+      }
+    }
+  }
+}

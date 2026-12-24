@@ -1,0 +1,88 @@
+using CodeGenNetta.Security;
+using FluentAssertions;
+
+namespace CodeGenNetta.Tests;
+
+public sealed class SecurityTests
+{
+    [Fact]
+    public void SecretRedactor_RedactsConnectionStringSecrets_AndApiKeys()
+    {
+        string raw = "Server=db.local;Database=Shop;User ID=sa;Password=SuperSecret!123;Trusted_Connection=False; Authorization: Bearer sk-proj-1234567890abcdef123456";
+        string clean = SecretRedactor.Redact(raw);
+
+        clean.Should().NotContain("SuperSecret!123");
+        clean.Should().NotContain("=sa;");
+        clean.Should().NotContain("sk-proj-");
+        clean.Should().Contain("Server=db.local");
+        clean.Should().Contain("Database=Shop");
+        clean.Should().Contain(SecretRedactor.Redacted);
+    }
+
+    [Fact]
+    public void SecretRedactor_RedactArguments_QuotesSpacesAndHidesPasswords()
+    {
+        string cmd = SecretRedactor.RedactArguments("dotnet", ["ef", "dbcontext", "scaffold", "Server=.;Pwd=TopSecret;Database=My Db"]);
+        cmd.Should().StartWith("dotnet ef dbcontext scaffold ");
+        cmd.Should().NotContain("TopSecret");
+        cmd.Should().Contain("Pwd=***REDACTED***");
+        cmd.Should().Contain("\"");
+    }
+
+    [Theory]
+    [InlineData("MyApp")]
+    [InlineData("Contoso.Shop_Web")]
+    [InlineData("_Internal2")]
+    public void InputValidator_AcceptsValidSolutionNames(string name)
+    {
+        Action act = () => InputValidator.ValidateSolutionName(name);
+        act.Should().NotThrow();
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("123App")]
+    [InlineData("My App")]
+    [InlineData("App;rm -rf /")]
+    [InlineData("../Evil")]
+    [InlineData("class")]
+    [InlineData("My.namespace.App")]
+    public void InputValidator_RejectsInvalidSolutionNames(string name)
+    {
+        Action act = () => InputValidator.ValidateSolutionName(name);
+        act.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public void InputValidator_NormalizesConnectionString_AndExtractsDatabase()
+    {
+        string normalized = InputValidator.NormalizeConnectionString("  Server=HOST\\\\SQLEXPRESS;Initial Catalog=OrdersDb;Trusted_Connection=True;  ");
+        normalized.Should().Be("Server=HOST\\SQLEXPRESS;Initial Catalog=OrdersDb;Trusted_Connection=True;");
+        InputValidator.ExtractDatabaseName(normalized).Should().Be("OrdersDb");
+    }
+
+    [Fact]
+    public void InputValidator_RejectsNewlineInConnectionString()
+    {
+        Action act = () => InputValidator.NormalizeConnectionString("Server=.;\nDatabase=Bad");
+        act.Should().Throw<ArgumentException>();
+    }
+
+    [Fact]
+    public void PathGuard_AllowsChildAndBlocksTraversal()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"cgn_guard_{Guid.NewGuid():N}");
+        var guard = new PathGuard(root);
+
+        string safe = guard.ResolveSafePath("Models/Product.cs");
+        safe.Should().StartWith(guard.RootPath);
+
+        Action escape = () => guard.ResolveSafePath("../../outside.txt");
+        escape.Should().Throw<UnauthorizedAccessException>();
+
+        // Sibling directory with matching prefix must also be rejected
+        string sibling = guard.RootPath + "_other/secret.txt";
+        Action siblingEscape = () => guard.ResolveSafePath(sibling);
+        siblingEscape.Should().Throw<UnauthorizedAccessException>();
+    }
+}
