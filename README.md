@@ -72,7 +72,7 @@ dotnet run --project src/CodeGenNetta -- migrate \
 
 *(Backward-compatible shorthand `dotnet run --project src/CodeGenNetta -- "<connectionString>" --output MyModernApp` is also supported.)*
 
-> **Connection string security:** By default, CodeGenNetta writes a safe placeholder into the generated `appsettings.json` and never writes credentials into `Program.cs`. Supply the real connection string to the generated app via `ConnectionStrings__DefaultConnection`, `dotnet user-secrets`, or pass `--write-dev-connection-string` to populate `appsettings.Development.json` (git-ignored).
+> **Connection string security:** CodeGenNetta always writes a SQL-auth placeholder (no password, no `Trusted_Connection=True`) into the generated `appsettings.json`, never writes credentials into `Program.cs`, and creates a `.gitignore` excluding `appsettings.Development.json`. From the web dashboard, **Write connection string to generated app (`appsettings.Development.json`)** is enabled by default so downloaded `.zip` apps run locally right away; from the CLI, pass `--write-dev-connection-string` (or configure `ConnectionStrings__DefaultConnection` / `dotnet user-secrets`).
 
 ### Run as an HTTP Web Dashboard (`serve`)
 
@@ -80,7 +80,7 @@ dotnet run --project src/CodeGenNetta -- migrate \
 dotnet run --project src/CodeGenNetta -- serve --port 8080
 ```
 
-Opens the Google Material 3 pastel dashboard, REST API, SSE live-progress endpoint (`POST /api/runs/stream`), `.zip` downloads, `POST /mcp` (read-only unless `CODEGENNETTA_MCP_ALLOW_MUTATIONS=true`), and downloadable spec endpoints (`/api/spec/md`, `/api/spec/pdf`, linked discreetly in the bottom-right footer). Optional auth via `CODEGENNETTA_API_TOKEN`.
+Opens the Google Material 3 pastel dashboard, REST API, SSE live-progress endpoint (`POST /api/runs/stream`), `.zip` downloads, `POST /mcp` (read-only unless `CODEGENNETTA_MCP_ALLOW_MUTATIONS=true`), and downloadable spec endpoints (`/api/spec/md`, `/api/spec/pdf`, linked discreetly in the bottom-right footer). Set `CODEGENNETTA_CONNECTION_STRING` in the server environment (e.g. Cloud Run env var / Secret Manager — never commit credentials to git) to offer a default demo database when users leave the input blank; the dashboard displays only the redacted server/database name and warns users to paste their own connection string if they want to target their own database. Optional auth via `CODEGENNETTA_API_TOKEN`.
 
 ### Run as an MCP Server
 

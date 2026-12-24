@@ -13,7 +13,7 @@ public sealed record PrerequisiteReport(bool AllReady, IReadOnlyList<ToolCheckIt
 
 public sealed class MigrationPipeline
 {
-    public const string ConnectionPlaceholder = "Server=localhost;Database=YOUR_DATABASE;Trusted_Connection=True;TrustServerCertificate=True;";
+    public const string ConnectionPlaceholder = "Server=YOUR_SERVER,1433;Database=YOUR_DATABASE;User Id=YOUR_USER;Password=YOUR_PASSWORD;TrustServerCertificate=True;";
 
     private readonly IProcessRunner _processRunner;
     private readonly IFileSystem _fileSystem;
@@ -254,6 +254,12 @@ public sealed class MigrationPipeline
             await _fileSystem.WriteAllTextAsync(devSettingsPath, updatedDev, ct);
         }
 
+        string gitIgnorePath = Path.Combine(request.OutputDirectory, ".gitignore");
+        if (!_fileSystem.FileExists(gitIgnorePath))
+        {
+            await _fileSystem.WriteAllTextAsync(gitIgnorePath, Templates.BuildGeneratedGitIgnore(), ct);
+        }
+
         string readmePath = Path.Combine(request.OutputDirectory, "README.md");
         if (!_fileSystem.FileExists(readmePath))
         {
@@ -266,13 +272,14 @@ public sealed class MigrationPipeline
                 request.UseDataAnnotations,
                 request.UseDatabaseNames,
                 request.Tables,
-                ConnectionPlaceholder);
+                ConnectionPlaceholder,
+                request.WriteDevConnectionString);
             await _fileSystem.WriteAllTextAsync(readmePath, readme, ct);
         }
 
         return request.WriteDevConnectionString
-            ? "Updated Program.cs, wrote placeholder to appsettings.json, and wrote connection string to appsettings.Development.json."
-            : "Updated Program.cs and wrote placeholder to appsettings.json (set ConnectionStrings__DefaultConnection or user-secrets before running).";
+            ? "Updated Program.cs, wrote placeholder to appsettings.json, wrote active connection string to appsettings.Development.json, and added .gitignore."
+            : "Updated Program.cs, wrote placeholder to appsettings.json, and added .gitignore (set ConnectionStrings__DefaultConnection or user-secrets before running).";
     }
 
     public async Task<ProcessResult> ScaffoldMvcControllerAsync(MigrationRequest request, string modelName, CancellationToken ct = default, bool noBuild = false)

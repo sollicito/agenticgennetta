@@ -103,6 +103,7 @@ internal static class DashboardHtml
             .conn-preview strong { color: var(--text); }
             .conn-preview .warn-text { color: var(--warn); display: block; margin-top: 3px; font-family: var(--sans); }
             .conn-preview .err-text { color: var(--err); display: block; margin-top: 3px; font-family: var(--sans); }
+            .default-db-notice { margin-top: 6px; padding: 9px 13px; border-radius: 10px; border: 1px solid var(--warn-bd); background: var(--warn-bg); color: var(--warn); font-family: var(--sans); font-size: 0.82rem; line-height: 1.45; }
             .app-footer { padding: 10px 24px 16px; text-align: right; }
             .spec-dark-links { font-size: 0.72rem; color: #9aa0a6; opacity: 0.58; transition: opacity .2s ease; letter-spacing: .01em; }
             .spec-dark-links:hover, .spec-dark-links:focus-within { opacity: 1; }
@@ -177,7 +178,7 @@ internal static class DashboardHtml
                   </div>
                 </div>
                 <div style="margin-top:12px">
-                  <label for="connStr">SQL Server Connection String <span class="muted">(used verbatim for this run; passwords are masked and never persisted)</span></label>
+                  <label for="connStr">SQL Server Connection String <span class="muted">(used verbatim for this run; passwords are masked and never logged or stored in reports)</span></label>
                   <div class="conn-row">
                     <input id="connStr" name="cgn_sql_target" type="text" class="masked" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="Server=...;Database=...;User ID=...;Password=...;TrustServerCertificate=True;" />
                     <button type="button" class="btn secondary" id="connToggleBtn">Show</button>
@@ -191,6 +192,7 @@ internal static class DashboardHtml
                 </div>
                 <div class="checks">
                   <label><input type="checkbox" id="dryRun" /> Dry Run (simulate without connecting)</label>
+                  <label title="Writes the active connection string into the generated appsettings.Development.json (git-ignored) so the downloaded app runs locally right away; appsettings.json stays password-free."><input type="checkbox" id="writeDevConn" checked /> Write connection string to generated app (<code>appsettings.Development.json</code>)</label>
                   <label title="Adds [Required], [StringLength], and [Key] attributes to scaffolded models for client-side validation"><input type="checkbox" id="useDataAnnotations" /> Data Annotations</label>
                   <label title="Keep exact SQL table and column names instead of PascalCase"><input type="checkbox" id="useDatabaseNames" /> Preserve DB Names</label>
                   <label><input type="checkbox" id="fallback" checked /> Fallback to deterministic if no API key</label>
@@ -327,6 +329,8 @@ internal static class DashboardHtml
             }
 
             let defaultConnectionConfigured = false;
+            let defaultConnectionServer = '';
+            let defaultConnectionDatabase = '';
             let solutionNameEdited = false;
             const supportsTextSecurity = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('-webkit-text-security', 'disc');
             let connMasked = true;
@@ -383,20 +387,32 @@ internal static class DashboardHtml
             function updateConnPreview() {
               const raw = $('connStr').value.trim();
               const out = $('connPreview');
+              const clearBtn = $('connClearBtn');
               if (!raw) {
-                if (!solutionNameEdited) $('solutionName').value = '';
-                out.innerHTML = defaultConnectionConfigured
-                  ? 'Blank &mdash; will use the server-configured <strong>CODEGENNETTA_CONNECTION_STRING</strong>.'
-                  : 'No connection string entered yet. Enter one for &ldquo;Run Migration&rdquo;, or click &ldquo;Run Sample Dry-Run&rdquo;.';
+                clearBtn.textContent = 'Clear';
+                clearBtn.disabled = true;
+                if (defaultConnectionConfigured) {
+                  if (!solutionNameEdited && defaultConnectionDatabase && defaultConnectionDatabase.toLowerCase() !== 'unknown') {
+                    $('solutionName').value = suggestSolutionName(defaultConnectionDatabase);
+                  }
+                  const srv = esc(defaultConnectionServer || '(server-configured)');
+                  const db = esc(defaultConnectionDatabase || '(server-configured)');
+                  out.innerHTML = `<div class="default-db-notice"><strong>Default demo database active</strong> &rarr; Server: <strong>${srv}</strong> | Database: <strong>${db}</strong> <span class="muted">(credentials stored securely on the server)</span>.<br/>If you leave this box blank and run a migration, you will get the <strong>default app generated from this shared demo database &mdash; not your own</strong>. Paste your own SQL Server connection string above to replace it and generate an app from your own database.</div>`;
+                } else {
+                  if (!solutionNameEdited) $('solutionName').value = '';
+                  out.innerHTML = 'No connection string entered yet. Enter one for &ldquo;Run Migration&rdquo;, or click &ldquo;Run Sample Dry-Run&rdquo;.';
+                }
                 return;
               }
+              clearBtn.disabled = false;
+              clearBtn.textContent = defaultConnectionConfigured ? 'Reset to Default' : 'Clear';
               const parsed = parseConnTarget(raw);
               const server = parsed.servers.length ? parsed.servers[parsed.servers.length - 1] : '(not specified)';
               const db = parsed.databases.length ? parsed.databases[parsed.databases.length - 1] : '(not specified)';
               if (!solutionNameEdited && parsed.databases.length === 1) {
                 $('solutionName').value = suggestSolutionName(parsed.databases[0]);
               }
-              let html = `Will send &rarr; Server: <strong>${esc(server)}</strong> | Database: <strong>${esc(db)}</strong> <span class="muted">(${raw.length} chars; credentials hidden)</span>`;
+              let html = `Will send &rarr; Server: <strong>${esc(server)}</strong> | Database: <strong>${esc(db)}</strong> <span class="muted">(custom; ${raw.length} chars; credentials hidden)</span>`;
               if (parsed.databases.length > 1 || parsed.servers.length > 1) {
                 const details = [];
                 if (parsed.servers.length > 1) details.push('Servers: ' + parsed.servers.join(', '));
@@ -425,6 +441,11 @@ internal static class DashboardHtml
             async function loadStatus() {
               const s = await api('/api/status');
               defaultConnectionConfigured = !!s.defaultConnectionConfigured;
+              defaultConnectionServer = s.defaultConnectionServer || '';
+              defaultConnectionDatabase = s.defaultConnectionDatabase || '';
+              $('connStr').placeholder = defaultConnectionConfigured
+                ? `Default demo database (${defaultConnectionDatabase || 'configured'}) — paste your own connection string to replace it`
+                : 'Server=...;Database=...;User ID=...;Password=...;TrustServerCertificate=True;';
               updateConnPreview();
               $('versionPill').textContent = 'v' + s.version;
               $('statProvider').textContent = s.geminiConfigured || s.openAiConfigured ? `${s.provider} / ${s.model}` : 'Deterministic';
@@ -491,6 +512,7 @@ internal static class DashboardHtml
                   useSample: false,
                   goal: $('goal').value.trim() || null,
                   dryRun: $('dryRun').checked,
+                  writeDevConnectionString: $('writeDevConn').checked,
                   useDataAnnotations: $('useDataAnnotations').checked,
                   useDatabaseNames: $('useDatabaseNames').checked,
                   fallbackToDeterministic: $('fallback').checked,
@@ -582,7 +604,14 @@ internal static class DashboardHtml
                   progressWrap.open = true;
                 } else if (res.downloadUrl) {
                   note.className = 'banner ok show';
-                  note.textContent = `Generated ${res.report.outputName} from database "${res.report.database}". Click "Download .zip" and follow its README.md to configure your connection string and run it.`;
+                  const usedDefault = res.connectionTarget && res.connectionTarget.source === 'env';
+                  const sourceText = usedDefault
+                    ? `the default demo database "${res.report.database}" (not your own — paste your own connection string above to target your database)`
+                    : `database "${res.report.database}"`;
+                  const cfgText = res.writeDevConnectionString
+                    ? 'appsettings.Development.json is pre-configured for local runs (git-ignored; appsettings.json stays password-free).'
+                    : 'Follow its README.md to configure your connection string and run it.';
+                  note.textContent = `Generated ${res.report.outputName} from ${sourceText}. Click "Download .zip" — ${cfgText}`;
                   progressWrap.open = false;
                 }
                 $('runOutputPre').textContent = JSON.stringify(res, null, 2);

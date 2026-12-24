@@ -50,7 +50,7 @@ public sealed record AddMemoryRequest(
 public static class WebServer
 {
     private const string SampleDryRunConnectionString =
-        "Server=localhost;Database=Northwind2014;Trusted_Connection=True;TrustServerCertificate=True;";
+        "Server=sample-sql.local,1433;Database=Northwind2014;User Id=demo;TrustServerCertificate=True;";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -156,6 +156,9 @@ public static class WebServer
             string activeProvider = hasGemini ? "gemini" : hasOpenAi ? "openai" : "none (deterministic only)";
             string activeModel = hasGemini ? options.GeminiModel : hasOpenAi ? options.OpenAiModel : "n/a";
 
+            string? defaultConn = env("CODEGENNETTA_CONNECTION_STRING");
+            bool hasDefaultConn = !string.IsNullOrWhiteSpace(defaultConn);
+
             IReadOnlyList<RunReport> runs = await memory.ListReportsAsync(100, token);
             IReadOnlyList<MemoryEntry> memories = await memory.ListMemoriesAsync(ct: token);
 
@@ -168,7 +171,9 @@ public static class WebServer
                 geminiConfigured = hasGemini,
                 openAiConfigured = hasOpenAi,
                 otlpConfigured = hasOtlp,
-                defaultConnectionConfigured = !string.IsNullOrWhiteSpace(env("CODEGENNETTA_CONNECTION_STRING")),
+                defaultConnectionConfigured = hasDefaultConn,
+                defaultConnectionServer = hasDefaultConn ? InputValidator.ExtractServerName(defaultConn!) : null,
+                defaultConnectionDatabase = hasDefaultConn ? InputValidator.ExtractDatabaseName(defaultConn!) : null,
                 apiTokenRequired = !string.IsNullOrWhiteSpace(apiToken),
                 mcpMutationsAllowed = mcpAllowMutations,
                 toolCount = tools.AllTools.Count,
@@ -356,7 +361,7 @@ public static class WebServer
                     payload.Tables,
                     payload.SkipApi ?? false,
                     payload.SkipTests ?? false,
-                    payload.WriteDevConnectionString ?? false,
+                    payload.WriteDevConnectionString ?? !dryRun,
                     dryRun,
                     force: true,
                     useDataAnnotations: payload.UseDataAnnotations ?? false,
@@ -428,6 +433,7 @@ public static class WebServer
                     {
                         report = agentRes.Report,
                         dryRun = prep.DryRun,
+                        writeDevConnectionString = prep.Request.WriteDevConnectionString,
                         connectionTarget = prep.ConnectionTarget,
                         finalMessage = agentRes.FinalMessage,
                         plan = agentRes.Plan,
@@ -440,6 +446,7 @@ public static class WebServer
                 {
                     report,
                     dryRun = prep.DryRun,
+                    writeDevConnectionString = prep.Request.WriteDevConnectionString,
                     connectionTarget = prep.ConnectionTarget,
                     finalMessage = report.Summary,
                     plan = (MigrationPlan?)null,

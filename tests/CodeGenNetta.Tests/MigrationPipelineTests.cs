@@ -108,10 +108,14 @@ public sealed class MigrationPipelineTests : IDisposable
         _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Contains("SalesViewController")), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Never);
         _proc.Verify(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.Count >= 3 && a[1] == "--no-build" && a[2] == "controller" && a.Contains("ProductController")), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()), Times.Once);
 
-        // Verify no secret leaked into Program.cs or appsettings.json
+        // Verify no secret or Windows Integrated Auth placeholder leaked into Program.cs or appsettings.json
         (await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "Program.cs"))).Should().NotContain("SuperSecretPassword");
-        (await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "appsettings.json"))).Should().NotContain("SuperSecretPassword");
+        string appSettings = await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "appsettings.json"));
+        appSettings.Should().NotContain("SuperSecretPassword");
+        appSettings.Should().NotContain("Trusted_Connection");
+        appSettings.Should().Contain("YOUR_SERVER");
         _fs.FileExists(Path.Combine(req.ProjectPath, "appsettings.Development.json")).Should().BeFalse();
+        (await _fs.ReadAllTextAsync(Path.Combine(outDir, ".gitignore"))).Should().Contain("appsettings.Development.json");
 
         // Verify generated README includes user-secrets guidance and no secrets
         string readmePath = Path.Combine(outDir, "README.md");
@@ -130,6 +134,45 @@ public sealed class MigrationPipelineTests : IDisposable
         MigrationRequest resumedReq = req with { ResumeRunId = "mig-1" };
         RunReport resumed = await _pipeline.ExecuteAsync(resumedReq, "mig-1");
         resumed.Steps.Should().OnlyContain(s => s.Status == "skipped");
+    }
+
+    [Fact]
+    public async Task ConfigureProgramAndSettingsAsync_WhenWriteDevEnabled_WritesDevSettingsAndKeepsAppSettingsClean()
+    {
+        const string conn = "Server=192.0.2.10,1433;Database=DemoDb;User Id=demo;Password=TestOnlyNotReal123!;Encrypt=False;TrustServerCertificate=True;";
+        string outDir = Path.Combine(_tempDir, "devconn");
+        MigrationRequest req = MigrationRequest.CreateValidated(
+            conn,
+            "DemoDbApp",
+            outDir,
+            writeDevConnectionString: true,
+            force: true);
+
+        await _fs.WriteAllTextAsync(Path.Combine(req.ProjectPath, "Program.cs"),
+            "var builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddControllersWithViews();\nvar app = builder.Build();\napp.Run();\n");
+        await _fs.WriteAllTextAsync(Path.Combine(req.ProjectPath, "appsettings.json"), "{}\n");
+        await _fs.WriteAllTextAsync(Path.Combine(req.ProjectPath, "appsettings.Development.json"), "{\"Logging\":{\"LogLevel\":{\"Default\":\"Information\"}}}\n");
+
+        string msg = await _pipeline.ConfigureProgramAndSettingsAsync(req);
+        msg.Should().Contain("appsettings.Development.json");
+
+        string appSettings = await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "appsettings.json"));
+        appSettings.Should().NotContain("TestOnlyNotReal123!");
+        appSettings.Should().NotContain("Trusted_Connection");
+
+        string devSettings = await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "appsettings.Development.json"));
+        devSettings.Should().Contain(conn);
+        devSettings.Should().Contain("Logging");
+
+        string program = await _fs.ReadAllTextAsync(Path.Combine(req.ProjectPath, "Program.cs"));
+        program.Should().NotContain("TestOnlyNotReal123!");
+
+        string gitIgnore = await _fs.ReadAllTextAsync(Path.Combine(outDir, ".gitignore"));
+        gitIgnore.Should().Contain("appsettings.Development.json");
+
+        string readme = await _fs.ReadAllTextAsync(Path.Combine(outDir, "README.md"));
+        readme.Should().Contain("pre-configured");
+        readme.Should().NotContain("TestOnlyNotReal123!");
     }
 
     [Fact]
