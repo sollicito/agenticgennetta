@@ -119,4 +119,20 @@ public sealed class MigrationPipelineTests : IDisposable
         RunReport resumed = await _pipeline.ExecuteAsync(resumedReq, "mig-1");
         resumed.Steps.Should().OnlyContain(s => s.Status == "skipped");
     }
+
+    [Fact]
+    public async Task CheckPrerequisitesAsync_ReadsVersionsFromDotnetToolList()
+    {
+        _proc.Setup(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.SequenceEqual(new[] { "--version" })), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ProcessResult(0, "8.0.404", "", TimeSpan.Zero, false, "dotnet --version"));
+        _proc.Setup(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.SequenceEqual(new[] { "tool", "list" })), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ProcessResult(1, "", "No manifest", TimeSpan.Zero, false, "dotnet tool list"));
+        _proc.Setup(p => p.RunAsync("dotnet", It.Is<IReadOnlyList<string>>(a => a.SequenceEqual(new[] { "tool", "list", "-g" })), It.IsAny<string>(), It.IsAny<TimeSpan?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ProcessResult(0, "Package Id Version Commands\n---\ndotnet-ef 8.0.11 dotnet-ef\ndotnet-aspnet-codegenerator 8.0.7 dotnet-aspnet-codegenerator\n", "", TimeSpan.Zero, false, "dotnet tool list -g"));
+
+        PrerequisiteReport report = await _pipeline.CheckPrerequisitesAsync(_tempDir);
+        report.AllReady.Should().BeTrue();
+        report.Checks.Should().Contain(c => c.Name == "dotnet-ef" && c.Detail == "8.0.11 (global)");
+        report.Checks.Should().Contain(c => c.Name == "dotnet-aspnet-codegenerator" && c.Detail == "8.0.7 (global)");
+    }
 }

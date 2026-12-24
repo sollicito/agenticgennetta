@@ -49,13 +49,56 @@ public sealed class MigrationPipeline
         ProcessResult sdk = await _processRunner.RunAsync("dotnet", ["--version"], dir, TimeSpan.FromSeconds(15), ct);
         checks.Add(new ToolCheckItem("dotnet", sdk.Success, sdk.Success ? sdk.StandardOutput.Trim() : sdk.StandardError));
 
-        ProcessResult ef = await _processRunner.RunAsync("dotnet", ["ef", "--version"], dir, TimeSpan.FromSeconds(15), ct);
-        checks.Add(new ToolCheckItem("dotnet-ef", ef.Success, ef.Success ? FirstNonEmptyLine(ef.StandardOutput) : "Not installed. Run 'dotnet tool restore' or 'dotnet tool install -g dotnet-ef --version 8.0.11'."));
+        string? efVersion = await FindDotnetToolVersionAsync("dotnet-ef", dir, ct);
+        if (efVersion is not null)
+        {
+            checks.Add(new ToolCheckItem("dotnet-ef", true, efVersion));
+        }
+        else
+        {
+            ProcessResult ef = await _processRunner.RunAsync("dotnet", ["ef", "--version"], dir, TimeSpan.FromSeconds(15), ct);
+            checks.Add(new ToolCheckItem("dotnet-ef", ef.Success, ef.Success ? FirstNonEmptyLine(ef.StandardOutput) : "Not installed. Run 'dotnet tool restore' or 'dotnet tool install -g dotnet-ef --version 8.0.11'."));
+        }
 
-        ProcessResult codegen = await _processRunner.RunAsync("dotnet", ["aspnet-codegenerator", "--version"], dir, TimeSpan.FromSeconds(15), ct);
-        checks.Add(new ToolCheckItem("dotnet-aspnet-codegenerator", codegen.Success, codegen.Success ? FirstNonEmptyLine(codegen.StandardOutput) : "Not installed. Run 'dotnet tool restore' or 'dotnet tool install -g dotnet-aspnet-codegenerator --version 8.0.7'."));
+        // dotnet-aspnet-codegenerator does not support --version; inspect local/global tool lists first, then -h.
+        string? codegenVersion = await FindDotnetToolVersionAsync("dotnet-aspnet-codegenerator", dir, ct);
+        if (codegenVersion is not null)
+        {
+            checks.Add(new ToolCheckItem("dotnet-aspnet-codegenerator", true, codegenVersion));
+        }
+        else
+        {
+            ProcessResult codegen = await _processRunner.RunAsync("dotnet", ["aspnet-codegenerator", "-h"], dir, TimeSpan.FromSeconds(15), ct);
+            checks.Add(new ToolCheckItem("dotnet-aspnet-codegenerator", codegen.Success, codegen.Success ? "installed" : "Not installed. Run 'dotnet tool restore' or 'dotnet tool install -g dotnet-aspnet-codegenerator --version 8.0.7'."));
+        }
 
         return new PrerequisiteReport(checks.All(c => c.Installed), checks);
+    }
+
+    private async Task<string?> FindDotnetToolVersionAsync(string packageId, string workingDirectory, CancellationToken ct)
+    {
+        (string[] Args, string Scope)[] scopes =
+        [
+            (["tool", "list"], "local"),
+            (["tool", "list", "-g"], "global")
+        ];
+
+        foreach ((string[] args, string scope) in scopes)
+        {
+            ProcessResult res = await _processRunner.RunAsync("dotnet", args, workingDirectory, TimeSpan.FromSeconds(15), ct);
+            if (!res.Success) continue;
+
+            foreach (string line in res.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                string[] parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length >= 2 && parts[0].Equals(packageId, StringComparison.OrdinalIgnoreCase))
+                {
+                    return $"{parts[1]} ({scope})";
+                }
+            }
+        }
+
+        return null;
     }
 
     public async Task<string> CreateSolutionAndProjectsAsync(MigrationRequest request, CancellationToken ct = default)

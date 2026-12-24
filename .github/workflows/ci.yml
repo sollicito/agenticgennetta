@@ -112,7 +112,9 @@ jobs:
           set -euo pipefail
           mkdir -p "$PWD/docker-state"
 
+          set +e
           {
+            set -euo pipefail
             echo "=== version ==="
             docker run --rm codegennetta:ci version
 
@@ -145,6 +147,8 @@ jobs:
             echo "$MCP_OUT"
             grep -q '"protocolVersion":"2024-11-05"' <<< "$MCP_OUT"
           } 2>&1 | tee docker-smoke.log
+          RC=${PIPESTATUS[0]}
+          set -e
 
           {
             echo "### Docker Container Smoke Run (\`codegennetta:ci\`)"
@@ -153,6 +157,12 @@ jobs:
             cat docker-smoke.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$RC" -ne 0 ]; then
+            TAIL=$(tail -n 15 docker-smoke.log | tr '\r\n' ' ')
+            echo "::error title=Docker Smoke Run Failed (exit ${RC})::${TAIL}"
+            exit "$RC"
+          fi
 
           echo "::notice title=Docker Smoke Run::Passed (version, doctor, memory, migrate --dry-run, history, trace latest, mcp)"
 
