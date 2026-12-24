@@ -111,7 +111,15 @@ public static class Program
                 sw.Stop();
                 results.Add(new EvalCaseResult(id, criterion, name, ok, Math.Round(sw.Elapsed.TotalMilliseconds, 1), detail));
                 Console.WriteLine($"[{(ok ? "PASS" : "FAIL")}] {id} ({criterion}) - {name} [{sw.Elapsed.TotalMilliseconds:F0}ms]");
-                if (!ok) Console.WriteLine($"       -> {detail}");
+                if (!ok)
+                {
+                    Console.WriteLine($"       -> {detail}");
+                    if (string.Equals(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), "true", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string flat = $"{name} | {detail}".Replace("\r", " ").Replace("\n", " ");
+                        Console.WriteLine($"::error title=Eval {id} Failed::{flat}");
+                    }
+                }
             }
         }
         finally
@@ -127,6 +135,27 @@ public static class Program
         string? dir = Path.GetDirectoryName(Path.GetFullPath(reportPath));
         if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
         await File.WriteAllTextAsync(reportPath, JsonSerializer.Serialize(report, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase, WriteIndented = true }));
+
+        string? summaryPath = Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY");
+        if (!string.IsNullOrWhiteSpace(summaryPath))
+        {
+            var md = new System.Text.StringBuilder();
+            md.AppendLine($"### Agent Evaluation Suite: {passed}/{results.Count} passed ({rate:F1}%)");
+            md.AppendLine();
+            md.AppendLine("| ID | Criterion | Case | Status | Duration | Detail |");
+            md.AppendLine("|---|---|---|---|---:|---|");
+            foreach (EvalCaseResult r in results)
+            {
+                string flatDetail = r.Detail.Replace("|", "\\|").Replace("\r", " ").Replace("\n", " ");
+                md.AppendLine($"| {r.Id} | {r.Criterion} | {r.Name} | {(r.Passed ? "PASS" : "FAIL")} | {r.DurationMs:F0} ms | {flatDetail} |");
+            }
+            await File.AppendAllTextAsync(summaryPath, md.ToString());
+        }
+
+        if (string.Equals(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), "true", StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine($"::notice title=Agent Evals::{passed}/{results.Count} passed ({rate:F1}%)");
+        }
 
         Console.WriteLine(new string('-', 76));
         Console.WriteLine($"Result: {passed}/{results.Count} passed ({rate:F1}%). Report: {Path.GetFullPath(reportPath)}");

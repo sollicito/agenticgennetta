@@ -25,10 +25,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
 
@@ -50,24 +50,6 @@ jobs:
           --collect:"XPlat Code Coverage"
           --results-directory ./TestResults
 
-      - name: Run agent evaluation benchmark suite
-        run: >
-          dotnet run
-          --project evals/CodeGenNetta.Evals/CodeGenNetta.Evals.csproj
-          --configuration Release
-          --no-build
-          -- ./TestResults/eval-report.json
-
-      - name: Verify MCP stdio handshake
-        shell: pwsh
-        run: |
-          $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-          $out = $req | dotnet run --project src/CodeGenNetta/CodeGenNetta.csproj --configuration Release --no-build -- mcp --state-dir ./TestResults/mcp-state
-          Write-Host $out
-          if ($out -notmatch '"protocolVersion":"2024-11-05"') {
-            throw "MCP initialize handshake failed."
-          }
-
       - name: Check coverage report
         if: matrix.os == 'ubuntu-latest'
         shell: bash
@@ -79,11 +61,26 @@ jobs:
           fi
           LINE_RATE=$(python3 -c "import xml.etree.ElementTree as ET; print(f'{float(ET.parse(\"$COV\").getroot().attrib[\"line-rate\"])*100:.1f}')")
           echo "Line coverage: ${LINE_RATE}%"
-          echo "### Coverage: ${LINE_RATE}%" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Line Coverage::${LINE_RATE}%"
+          echo "### Line Coverage: ${LINE_RATE}%" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify MCP stdio handshake
+        shell: pwsh
+        run: |
+          $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+          $out = $req | dotnet src/CodeGenNetta/bin/Release/net8.0/CodeGenNetta.dll mcp --state-dir ./TestResults/mcp-state
+          Write-Host $out
+          if ($out -notmatch '"protocolVersion":"2024-11-05"') {
+            Write-Host "::error title=MCP Handshake Failed::Output was: $out"
+            throw "MCP initialize handshake failed."
+          }
+
+      - name: Run agent evaluation benchmark suite
+        run: dotnet evals/CodeGenNetta.Evals/bin/Release/net8.0/CodeGenNetta.Evals.dll ./TestResults/eval-report.json
 
       - name: Upload test & eval artifacts
         if: always() && matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: test-and-eval-results
           path: ./TestResults
@@ -94,7 +91,7 @@ jobs:
     needs: build-test-eval
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
