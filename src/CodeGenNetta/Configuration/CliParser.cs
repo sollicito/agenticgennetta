@@ -25,6 +25,9 @@ public sealed record CliParseResult
     public string? Goal { get; set; }
     public string? Provider { get; set; }
     public string? Model { get; set; }
+    public string? FastModel { get; set; }
+    public string? ReasoningModel { get; set; }
+    public bool DisableModelRouting { get; set; }
     public string? BaseUrl { get; set; }
     public string? ResumeRunId { get; set; }
     public string? TargetRunId { get; set; }
@@ -172,6 +175,17 @@ public static class CliParser
                 case "--model":
                     if (!TryReadValue(out string model)) return Fail($"Missing value for {key}.");
                     result.Model = model;
+                    break;
+                case "--model-fast":
+                    if (!TryReadValue(out string fastModel)) return Fail($"Missing value for {key}.");
+                    result.FastModel = fastModel;
+                    break;
+                case "--model-reasoning":
+                    if (!TryReadValue(out string reasoningModel)) return Fail($"Missing value for {key}.");
+                    result.ReasoningModel = reasoningModel;
+                    break;
+                case "--no-model-routing":
+                    result.DisableModelRouting = true;
                     break;
                 case "--base-url":
                     if (!TryReadValue(out string baseUrl)) return Fail($"Missing value for {key}.");
@@ -363,7 +377,10 @@ public static class CliParser
         AGENT OPTIONS:
           -g, --goal <text>           Custom migration goal for the supervisor agent
           --provider <name>           auto | gemini | openai
-          --model <name>              Override model name
+          --model <name>              Override balanced model (pins all tiers if fast/reasoning omitted)
+          --model-fast <name>         Override Fast-tier model (scaffolding, compaction, reflection)
+          --model-reasoning <name>    Override Reasoning-tier model (planning, build repair, escalation)
+          --no-model-routing          Disable dynamic complexity-based model routing
           --base-url <url>            Override OpenAI-compatible endpoint base URL
           --max-turns <int>           Max supervisor turns (default: 30)
           --max-tokens <int>          Max total token budget (default: 120000)

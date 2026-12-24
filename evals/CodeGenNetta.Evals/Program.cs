@@ -80,7 +80,8 @@ public static class Program
             ("E09", "Tool & Interface Design", "MCP JSON-RPC 2.0 server lifecycle (initialize, tools, resources, prompts)", EvalMcpRoundTripAsync),
             ("E10", "Context & Memory", "Cross-session semantic memory recall injects learned database note", EvalCrossSessionMemoryAsync),
             ("E11", "Context & Memory", "Context compaction evicts old turns while keeping pinned goal & tool pairs", EvalContextCompactionAsync),
-            ("E12", "Observability & Tracing", "Secret redaction scrubs passwords across prompts, traces, checkpoints & reports", EvalSecretRedactionAsync)
+            ("E12", "Observability & Tracing", "Secret redaction scrubs passwords across prompts, traces, checkpoints & reports", EvalSecretRedactionAsync),
+            ("E13", "Orchestration & Logic", "Dynamic model routing selects Fast/Balanced/Reasoning by complexity and escalates on failure", EvalDynamicModelRoutingAsync)
         };
 
         var results = new List<EvalCaseResult>();
@@ -370,5 +371,78 @@ public static class Program
         bool leakedInPrompt = llm.Requests.SelectMany(r => r.Messages).Any(m => m.Content.Contains(secret)) || llm.Requests.Any(r => r.SystemPrompt.Contains(secret));
         bool leakedOnDisk = allState.Contains(secret);
         return (!leakedInPrompt && !leakedOnDisk, $"leakedInPrompt={leakedInPrompt}, leakedOnDisk={leakedOnDisk}");
+    }
+
+    private sealed class TieredEvalLlm(string model, Func<string, LlmResponse> next) : ILlmClient
+    {
+        public string ProviderName => "gemini";
+        public string ModelName => model;
+        public Task<LlmResponse> CompleteAsync(LlmRequest request, CancellationToken ct = default) =>
+            Task.FromResult(next(model));
+    }
+
+    private static async Task<(bool, string)> EvalDynamicModelRoutingAsync(string dir)
+    {
+        var fs = new FileSystem();
+        string work = Path.Combine(dir, "work");
+        Directory.CreateDirectory(work);
+        var memory = new JsonMemoryStore(Path.Combine(dir, ".state"), fs);
+        var proc = new FakeProcessRunner((c, a, _) => new ProcessResult(0, "ok", "", TimeSpan.FromMilliseconds(2), false, $"{c} {string.Join(' ', a)}"));
+        var pipeline = new MigrationPipeline(proc, fs, new ModelEnricher(fs), new ModelAnalyzer(fs), memory, NullLogger<MigrationPipeline>.Instance, maxRetries: 0);
+
+        var script = new Queue<(string Text, ToolCall[] Calls)>(
+        [
+            ("Plan.", [new ToolCall("1", "record_plan", """{"goal":"Migrate EvalDb","steps":[{"id":"1","title":"Run","status":"in_progress"}]}""")]),
+            ("Scaffold.", [new ToolCall("2", "delegate_to_specialist", """{"role":"code_scaffolder","task":"Check workspace files."}""")]),
+            ("", [new ToolCall("3", "inspect_workspace", "{}")]),
+            ("Workspace ready.", []),
+            ("Analyze.", [new ToolCall("4", "delegate_to_specialist", """{"role":"schema_analyst","task":"Inspect generated models."}""")]),
+            ("Models look standard.", []),
+            ("Read missing file.", [new ToolCall("5", "read_file", """{"path":"missing.cs"}""")]),
+            ("Escalate to repair.", [new ToolCall("6", "delegate_to_specialist", """{"role":"build_repair","task":"Fix missing file build issue."}""")]),
+            ("Resolved.", []),
+            ("Done.", [])
+        ]);
+
+        var calledModels = new List<string>();
+        LlmResponse Next(string model)
+        {
+            calledModels.Add(model);
+            (string text, ToolCall[] calls) = script.Dequeue();
+            return new LlmResponse(text, calls, new TokenUsage(100, 30), calls.Length > 0 ? "tool_calls" : "stop", "gemini", model);
+        }
+
+        var router = new ComplexityModelRouter(
+            new TieredEvalLlm("gemini-2.5-flash-lite", Next),
+            new TieredEvalLlm("gemini-2.5-flash", Next),
+            new TieredEvalLlm("gemini-2.5-pro", Next));
+
+        var opts = new AgentOptions { EnableReflection = false, MaxTurns = 15, EnableModelRouting = true };
+        var agent = new MigrationAgent(router, new ToolRegistry(MigrationTools.CreateAll()), pipeline, fs, memory, new ContextManager(), opts, NullLogger<MigrationAgent>.Instance);
+        var req = MigrationRequest.CreateValidated("Server=.;Database=EvalDb;", "EvalApp", work, force: true);
+
+        AgentRunResult res = await agent.RunAsync(req, customGoal: "Migrate EvalDb cleanly.", approvalGate: new AutoApproveGate(), runId: "eval-13");
+
+        string[] expected =
+        [
+            "gemini-2.5-pro",        // supervisor turn 1 (planning)
+            "gemini-2.5-flash-lite", // supervisor turn 2 (post-plan execution)
+            "gemini-2.5-flash-lite", // code_scaffolder turn 1
+            "gemini-2.5-flash-lite", // code_scaffolder turn 2
+            "gemini-2.5-flash-lite", // supervisor turn 3
+            "gemini-2.5-flash",      // schema_analyst turn 1
+            "gemini-2.5-flash-lite", // supervisor turn 4 (read_file fails)
+            "gemini-2.5-pro",        // supervisor turn 5 (escalated after failure)
+            "gemini-2.5-pro",        // build_repair turn 1
+            "gemini-2.5-flash-lite"  // supervisor turn 6 (recovered)
+        ];
+
+        bool sequenceOk = calledModels.SequenceEqual(expected);
+        bool ok = res.Report.Status == "succeeded" &&
+                  res.Report.ModelRoutingEnabled &&
+                  res.Report.ModelUsage.Count == 3 &&
+                  res.Report.EstimatedCostUsd > 0 &&
+                  sequenceOk;
+        return (ok, $"status={res.Report.Status}, tiers={res.Report.ModelUsage.Count}, seqOk={sequenceOk}, models=[{string.Join(',', calledModels)}]");
     }
 }

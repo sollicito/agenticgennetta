@@ -4,8 +4,8 @@ An **autonomous .NET 8 SQL Server migration agent**, **MCP (Model Context Protoc
 
 ## Key Capabilities
 
-- **Multi-Agent Orchestration (`agent`)**: Supervisor agent with explicit persisted planning (`record_plan` / `update_plan_step`), 4 least-privilege specialist sub-agents (`schema_analyst`, `code_scaffolder`, `build_repair`, `test_auditor`), parallel read-only / sequential mutating tool dispatch, stuck-loop detection, token-budget enforcement, and post-run reflection.
-- **Provider-Agnostic LLM Clients**: Native REST adapters for **Google Gemini** (`GEMINI_API_KEY`, default `gemini-2.5-flash`) and **OpenAI-compatible** Chat Completions endpoints (`OPENAI_API_KEY`, works with OpenAI, OpenRouter, LiteLLM, vLLM, Ollama) with exponential-backoff retry on `429`/`5xx`.
+- **Multi-Agent Orchestration & Dynamic Model Routing (`agent`)**: Supervisor agent with explicit persisted planning (`record_plan` / `update_plan_step`), 4 least-privilege specialist sub-agents (`schema_analyst`, `code_scaffolder`, `build_repair`, `test_auditor`), **dynamic 3-tier complexity-based model routing** (`ComplexityModelRouter`: `Fast` for scaffolding/compaction/reflection/routine execution, `Balanced` for schema analysis and test auditing, `Reasoning` for planning, `build_repair`, failure escalation, and complex schemas — with budget-aware downgrades at `>= 85%` token usage and automatic HTTP-error fallback to the balanced model), parallel read-only / sequential mutating tool dispatch, stuck-loop detection, token-budget enforcement, and post-run reflection.
+- **Provider-Agnostic LLM Clients**: Native REST adapters for **Google Gemini** (`GEMINI_API_KEY`: `gemini-2.5-flash-lite` / `gemini-2.5-flash` / `gemini-2.5-pro`) and **OpenAI-compatible** Chat Completions endpoints (`OPENAI_API_KEY`: `gpt-4.1-nano` / `gpt-4o-mini` / `gpt-4o`, works with OpenAI, OpenRouter, LiteLLM, vLLM, Ollama) with exponential-backoff retry on `429`/`5xx`.
 - **MCP Server (`mcp` / `POST /mcp`)**: Spec-compliant JSON-RPC 2.0 (`2024-11-05`) server exposing 24 of 25 workspace/migration tools (with safety annotations; `delegate_to_specialist` is reserved for the internal supervisor), resources (`codegennetta://memories`, `codegennetta://reports/latest`), and reusable prompts (`migrate-sql2014`, `repair-build`). See [mcp.example.json](mcp.example.json).
 - **Web Dashboard, REST API & Live SSE (`serve`)**: Google Material 3 pastel single-page UI backed by Kestrel Minimal API (`POST /api/runs/stream` live progress via Server-Sent Events, anti-autofill connection-string input with live `Server | Database` preview, auto-filled solution name, `.zip` artifact download, `POST /mcp`, and downloadable spec files at `/api/spec/md` and `/api/spec/pdf`).
 - **25 Schema-Validated Tools & Guardrails**: Runtime JSON Schema validation (`ToolArgumentValidator`), `ReadOnly`/`Mutating`/`Destructive` risk tiers, human-in-the-loop approval gate (`IApprovalGate`), workspace sandboxing (`PathGuard`), `ProcessStartInfo.ArgumentList` (no shell injection), and `SecretRedactor` scrubbing credentials from prompts, logs, traces, checkpoints, and reports.
@@ -57,7 +57,7 @@ Useful flags:
 - `--tables Product,Order`: restrict scaffolding to specific tables.
 - `--data-annotations`: pass `--data-annotations` to `dotnet ef dbcontext scaffold`.
 - `--use-database-names`: preserve exact SQL table and column names.
-- `--provider gemini|openai --model <name> --base-url <url>`: override LLM backend.
+- `--provider gemini|openai --model <name> --model-fast <name> --model-reasoning <name> --no-model-routing --base-url <url>`: configure LLM backend and 3-tier routing (passing `--model` alone pins all tiers).
 - `--max-turns 30 --max-tokens 120000 --max-context-tokens 24000`: configure loop and context budgets.
 - `--json-logs --verbose`: emit structured JSON debug logs.
 
@@ -114,16 +114,16 @@ dotnet build CodeGenNetta.sln -c Release
 # Unit & integration tests with Cobertura coverage
 dotnet test CodeGenNetta.sln -c Release --collect:"XPlat Code Coverage"
 
-# 12-case deterministic agent evaluation benchmark (outputs .codegennetta/eval-report.json)
+# 13-case deterministic agent evaluation benchmark (outputs .codegennetta/eval-report.json)
 dotnet run --project evals/CodeGenNetta.Evals -c Release
 ```
 
 ### Verification & CI
 
 The solution includes:
-- **Unit & integration test project** (`tests/CodeGenNetta.Tests`): 46 xUnit test cases (36 `[Fact]` + 10 `[InlineData]` rows) covering security (`SecretRedactor`, `InputValidator`, `PathGuard`), `FileSystem`, `ProcessRunner` (including timeouts), `ModelEnricher`, `ModelAnalyzer`, `Templates`, `JsonMemoryStore`, `ContextManager`, `JsonlTraceExporter`, `MigrationPipeline`, `GeminiLlmClient`, `OpenAiCompatibleLlmClient`, `LlmClientFactory`, `ToolRegistry`, `McpServer`, `PolicyApprovalGate`, `MigrationAgent`, `CliParser`, and `Program`.
-- **Agent evaluation suite** (`evals/CodeGenNetta.Evals`): 12 golden-trajectory scenarios (`E01`–`E12`) covering happy-path planning, `build_repair` delegation, keyless-entity skipping, stuck-loop detection, token-budget enforcement, schema-validation self-correction, path-traversal blocking, HITL approval denial, MCP round-trip, cross-session memory recall, context compaction, and secret redaction.
-- **GitHub Actions** (`.github/workflows/ci.yml`): Runs restore, Release build, unit tests with Cobertura coverage (enforcing a `>= 70%` minimum line-coverage gate on Ubuntu), the 12-case eval suite, MCP `initialize` handshake verification, and a Docker build + live container smoke test (including `--no-build`, `POST /api/runs/stream`, `/api/spec/md`, `/api/spec/pdf`, and `POST /mcp`).
+- **Unit & integration test project** (`tests/CodeGenNetta.Tests`): 55 xUnit test cases (45 `[Fact]` + 10 `[InlineData]` rows) across 10 test files covering security (`SecretRedactor`, `InputValidator`, `PathGuard`), `FileSystem`, `ProcessRunner` (including timeouts), `ModelEnricher`, `ModelAnalyzer`, `Templates`, `JsonMemoryStore`, `ContextManager`, `JsonlTraceExporter`, `MigrationPipeline`, `GeminiLlmClient`, `OpenAiCompatibleLlmClient`, `LlmClientFactory`, `ComplexityModelRouter`, `ToolRegistry`, `McpServer`, `PolicyApprovalGate`, `MigrationAgent`, `CliParser`, and `Program`.
+- **Agent evaluation suite** (`evals/CodeGenNetta.Evals`): 13 golden-trajectory scenarios (`E01`–`E13`) covering happy-path planning, `build_repair` delegation, keyless-entity skipping, stuck-loop detection, token-budget enforcement, schema-validation self-correction, path-traversal blocking, HITL approval denial, MCP round-trip, cross-session memory recall, context compaction, secret redaction, and dynamic 3-tier model routing with failure escalation.
+- **GitHub Actions** (`.github/workflows/ci.yml`): Runs restore, Release build, unit tests with Cobertura coverage (enforcing a `>= 70%` minimum line-coverage gate on Ubuntu), the 13-case eval suite, MCP `initialize` handshake verification, and a Docker build + live container smoke test (including `--no-build`, `POST /api/runs/stream`, `/api/spec/md`, `/api/spec/pdf`, and `POST /mcp`).
 
 > **Note:** On machines enforcing Windows Defender Application Control (WDAC), running locally built unsigned test/eval assemblies from a user-profile path may fail with `0x800711C7`; execute `dotnet test` and `CodeGenNetta.Evals` on a WDAC-exempt path or in CI.
 
@@ -141,7 +141,7 @@ The solution includes:
 ├── ARCHITECTURE.md                 # Architecture diagram & rubric mapping
 ├── src/CodeGenNetta/               # Agent, MCP server, tools, memory, LLM clients, OTel, pipeline
 ├── tests/CodeGenNetta.Tests/       # xUnit unit & integration tests
-└── evals/CodeGenNetta.Evals/       # 12-case offline agent evaluation benchmark
+└── evals/CodeGenNetta.Evals/       # 13-case offline agent evaluation benchmark
 ```
 
 ## License

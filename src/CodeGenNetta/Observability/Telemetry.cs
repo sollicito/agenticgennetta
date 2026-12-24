@@ -44,17 +44,24 @@ public static class Telemetry
     public static readonly Counter<long> GuardrailBlocks = Meter.CreateCounter<long>(
         "codegennetta.guardrail.blocks", description: "Total actions blocked by validation, approval, or path guard.");
 
-    // Approximate per-1M-token USD rates for offline cost estimation (overrideable via config if needed)
+    public static readonly Counter<long> ModelRoutings = Meter.CreateCounter<long>(
+        "codegennetta.llm.routings", description: "Total dynamic model routing decisions by tier, task kind, and model.");
+
+    // Approximate per-1M-token USD rates for offline cost estimation (most-specific model names first)
     public static double EstimateCostUsd(string model, int inputTokens, int outputTokens)
     {
         (double inPerM, double outPerM) = model.ToLowerInvariant() switch
         {
+            string m when m.Contains("gemini-2.5-flash-lite") => (0.10, 0.40),
             string m when m.Contains("gemini-2.5-flash") => (0.15, 0.60),
             string m when m.Contains("gemini-2.5-pro") => (1.25, 10.00),
+            string m when m.Contains("gemini-2.0-flash-lite") => (0.075, 0.30),
             string m when m.Contains("gemini-2.0-flash") => (0.10, 0.40),
+            string m when m.Contains("gpt-4.1-nano") => (0.10, 0.40),
+            string m when m.Contains("gpt-4.1-mini") => (0.40, 1.60),
+            string m when m.Contains("gpt-4.1") => (2.00, 8.00),
             string m when m.Contains("gpt-4o-mini") => (0.15, 0.60),
             string m when m.Contains("gpt-4o") => (2.50, 10.00),
-            string m when m.Contains("gpt-4.1-mini") => (0.40, 1.60),
             _ => (0.50, 1.50)
         };
 

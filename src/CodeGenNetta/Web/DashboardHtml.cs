@@ -195,6 +195,7 @@ internal static class DashboardHtml
                   <label title="Writes the active connection string into the generated appsettings.Development.json (git-ignored) so the downloaded app runs locally right away; appsettings.json stays password-free."><input type="checkbox" id="writeDevConn" checked /> Write connection string to generated app (<code>appsettings.Development.json</code>)</label>
                   <label title="Adds [Required], [StringLength], and [Key] attributes to scaffolded models for client-side validation"><input type="checkbox" id="useDataAnnotations" /> Data Annotations</label>
                   <label title="Keep exact SQL table and column names instead of PascalCase"><input type="checkbox" id="useDatabaseNames" /> Preserve DB Names</label>
+                  <label title="Routes simple tasks to Fast, analysis/testing to Balanced, and planning, build repair, or failed turns to Reasoning (with automatic fallback)"><input type="checkbox" id="modelRouting" checked /> Dynamic model routing (3-tier)</label>
                   <label><input type="checkbox" id="fallback" checked /> Fallback to deterministic if no API key</label>
                   <label><input type="checkbox" id="skipApi" /> Skip REST API / Swagger</label>
                   <label><input type="checkbox" id="skipTests" /> Skip xUnit tests</label>
@@ -448,7 +449,14 @@ internal static class DashboardHtml
                 : 'Server=...;Database=...;User ID=...;Password=...;TrustServerCertificate=True;';
               updateConnPreview();
               $('versionPill').textContent = 'v' + s.version;
-              $('statProvider').textContent = s.geminiConfigured || s.openAiConfigured ? `${s.provider} / ${s.model}` : 'Deterministic';
+              const provEl = $('statProvider');
+              if (s.geminiConfigured || s.openAiConfigured) {
+                provEl.textContent = s.modelRoutingEnabled && s.modelTiers ? `${s.provider} (3-tier)` : `${s.provider} / ${s.model}`;
+                provEl.title = s.modelTiers ? `Fast: ${s.modelTiers.fast} | Balanced: ${s.modelTiers.balanced} | Reasoning: ${s.modelTiers.reasoning}` : '';
+              } else {
+                provEl.textContent = 'Deterministic';
+                provEl.title = '';
+              }
               $('statTools').textContent = s.toolCount;
               $('statSpecs').textContent = s.specialists.length;
               $('statMem').textContent = s.memoryCount;
@@ -456,6 +464,7 @@ internal static class DashboardHtml
               $('statusPills').innerHTML = [
                 `<span class="pill ${s.geminiConfigured ? 'ok' : ''}">Gemini: ${s.geminiConfigured ? 'ready' : 'not set'}</span>`,
                 `<span class="pill ${s.openAiConfigured ? 'ok' : ''}">OpenAI: ${s.openAiConfigured ? 'ready' : 'not set'}</span>`,
+                `<span class="pill ${s.modelRoutingEnabled ? 'ok' : ''}" title="${esc(s.modelTiers ? `Fast: ${s.modelTiers.fast} · Balanced: ${s.modelTiers.balanced} · Reasoning: ${s.modelTiers.reasoning}` : 'Dynamic routing by task complexity')}">Routing: ${s.modelRoutingEnabled ? '3-tier' : 'static'}</span>`,
                 `<span class="pill ${s.otlpConfigured ? 'ok' : ''}">OTel: ${s.otlpConfigured ? 'OTLP' : 'local JSONL'}</span>`,
                 `<span class="pill ok">MCP: ${s.mcpMutationsAllowed ? 'read/write' : 'read-only'}</span>`
               ].join('');
@@ -469,7 +478,7 @@ internal static class DashboardHtml
               }
 
               $('specList').innerHTML = s.specialists.map(sp =>
-                `<div class="mem-item"><strong>${esc(sp.name)}</strong> <span class="pill">${sp.toolCount} tools</span><p class="muted" style="margin:6px 0 0">${esc(sp.description)}</p></div>`
+                `<div class="mem-item"><strong>${esc(sp.name)}</strong> <span class="pill">${sp.toolCount} tools</span> ${sp.defaultTier ? `<span class="pill ok">tier: ${esc(sp.defaultTier)}</span>` : ''}<p class="muted" style="margin:6px 0 0">${esc(sp.description)}</p></div>`
               ).join('');
             }
 
@@ -515,6 +524,7 @@ internal static class DashboardHtml
                   writeDevConnectionString: $('writeDevConn').checked,
                   useDataAnnotations: $('useDataAnnotations').checked,
                   useDatabaseNames: $('useDatabaseNames').checked,
+                  enableModelRouting: $('modelRouting').checked,
                   fallbackToDeterministic: $('fallback').checked,
                   skipApi: $('skipApi').checked,
                   skipTests: $('skipTests').checked,

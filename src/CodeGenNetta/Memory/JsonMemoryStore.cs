@@ -325,6 +325,7 @@ public sealed partial class JsonMemoryStore : IMemoryStore
         {
             Summary = report.Summary is null ? null : SecretRedactor.Redact(report.Summary),
             Steps = report.Steps.Select(s => s with { Detail = SecretRedactor.Redact(s.Detail) }).ToList(),
+            RoutingDecisions = report.RoutingDecisions.Select(r => r with { Reason = SecretRedactor.Redact(r.Reason) }).ToList(),
             Warnings = report.Warnings.Select(SecretRedactor.Redact).ToList(),
             Errors = report.Errors.Select(SecretRedactor.Redact).ToList()
         };

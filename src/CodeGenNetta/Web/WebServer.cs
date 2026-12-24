@@ -39,7 +39,10 @@ public sealed record StartRunRequest(
     string? Model,
     bool? UseSample = null,
     bool? UseDataAnnotations = null,
-    bool? UseDatabaseNames = null);
+    bool? UseDatabaseNames = null,
+    string? FastModel = null,
+    string? ReasoningModel = null,
+    bool? EnableModelRouting = null);
 
 public sealed record AddMemoryRequest(
     string? Category,
@@ -168,6 +171,12 @@ public static class WebServer
                 version = Telemetry.ServiceVersion,
                 provider = activeProvider,
                 model = activeModel,
+                modelRoutingEnabled = options.EnableModelRouting,
+                modelTiers = hasGemini
+                    ? new { fast = options.GeminiFastModel, balanced = options.GeminiModel, reasoning = options.GeminiReasoningModel }
+                    : hasOpenAi
+                        ? new { fast = options.OpenAiFastModel, balanced = options.OpenAiModel, reasoning = options.OpenAiReasoningModel }
+                        : (object?)null,
                 geminiConfigured = hasGemini,
                 openAiConfigured = hasOpenAi,
                 otlpConfigured = hasOtlp,
@@ -181,10 +190,10 @@ public static class WebServer
                 memoryCount = memories.Count,
                 specialists = new[]
                 {
-                    new { SpecialistRoles.SchemaAnalyst.Name, SpecialistRoles.SchemaAnalyst.Description, toolCount = SpecialistRoles.SchemaAnalyst.AllowedTools!.Count },
-                    new { SpecialistRoles.CodeScaffolder.Name, SpecialistRoles.CodeScaffolder.Description, toolCount = SpecialistRoles.CodeScaffolder.AllowedTools!.Count },
-                    new { SpecialistRoles.BuildRepair.Name, SpecialistRoles.BuildRepair.Description, toolCount = SpecialistRoles.BuildRepair.AllowedTools!.Count },
-                    new { SpecialistRoles.TestAuditor.Name, SpecialistRoles.TestAuditor.Description, toolCount = SpecialistRoles.TestAuditor.AllowedTools!.Count }
+                    new { SpecialistRoles.SchemaAnalyst.Name, SpecialistRoles.SchemaAnalyst.Description, toolCount = SpecialistRoles.SchemaAnalyst.AllowedTools!.Count, defaultTier = SpecialistRoles.SchemaAnalyst.DefaultTier.ToString().ToLowerInvariant() },
+                    new { SpecialistRoles.CodeScaffolder.Name, SpecialistRoles.CodeScaffolder.Description, toolCount = SpecialistRoles.CodeScaffolder.AllowedTools!.Count, defaultTier = SpecialistRoles.CodeScaffolder.DefaultTier.ToString().ToLowerInvariant() },
+                    new { SpecialistRoles.BuildRepair.Name, SpecialistRoles.BuildRepair.Description, toolCount = SpecialistRoles.BuildRepair.AllowedTools!.Count, defaultTier = SpecialistRoles.BuildRepair.DefaultTier.ToString().ToLowerInvariant() },
+                    new { SpecialistRoles.TestAuditor.Name, SpecialistRoles.TestAuditor.Description, toolCount = SpecialistRoles.TestAuditor.AllowedTools!.Count, defaultTier = SpecialistRoles.TestAuditor.DefaultTier.ToString().ToLowerInvariant() }
                 }
             });
         });
@@ -372,15 +381,20 @@ public static class WebServer
                 return (null, Results.BadRequest(new { error = SecretRedactor.Redact(ex.Message) }));
             }
 
-            ILlmClient? llm = null;
+            IModelRouter? router = null;
             AgentOptions? effectiveOptions = null;
             if (mode == "agent")
             {
                 effectiveOptions = new AgentOptions
                 {
                     Provider = options.Provider,
+                    EnableModelRouting = payload.EnableModelRouting ?? options.EnableModelRouting,
+                    GeminiFastModel = options.GeminiFastModel,
                     GeminiModel = options.GeminiModel,
+                    GeminiReasoningModel = options.GeminiReasoningModel,
+                    OpenAiFastModel = options.OpenAiFastModel,
                     OpenAiModel = options.OpenAiModel,
+                    OpenAiReasoningModel = options.OpenAiReasoningModel,
                     OpenAiBaseUrl = options.OpenAiBaseUrl,
                     MaxTurns = Math.Clamp(payload.MaxTurns ?? options.MaxTurns, 1, 100),
                     MaxSpecialistTurns = options.MaxSpecialistTurns,
@@ -396,8 +410,15 @@ public static class WebServer
                     EnableReflection = options.EnableReflection
                 };
 
-                (llm, string? llmError) = LlmClientFactory.TryCreate(effectiveOptions, payload.Provider, payload.Model, getEnv: env);
-                if (llm is null && !(payload.FallbackToDeterministic ?? false))
+                (router, string? llmError) = LlmClientFactory.TryCreateRouter(
+                    effectiveOptions,
+                    payload.Provider,
+                    payload.Model,
+                    payload.FastModel,
+                    payload.ReasoningModel,
+                    disableModelRouting: !effectiveOptions.EnableModelRouting,
+                    getEnv: env);
+                if (router is null && !(payload.FallbackToDeterministic ?? false))
                 {
                     return (null, Results.BadRequest(new
                     {
@@ -414,7 +435,7 @@ public static class WebServer
                 database = request.DatabaseName
             };
 
-            return (new PreparedRun(mode, payload, request, runId, runOutputDir, dryRun, connectionTarget, llm, effectiveOptions), null);
+            return (new PreparedRun(mode, payload, request, runId, runOutputDir, dryRun, connectionTarget, router, effectiveOptions), null);
         }
 
         async Task<object> ExecutePreparedRunAsync(PreparedRun prep, Action<string, string, string>? onProgress, CancellationToken token)
@@ -424,10 +445,10 @@ public static class WebServer
 
             try
             {
-                if (prep.Llm is not null && prep.EffectiveOptions is not null)
+                if (prep.Router is not null && prep.EffectiveOptions is not null)
                 {
                     onProgress?.Invoke("agent", "running", "Autonomous multi-agent supervisor is planning and executing...");
-                    var agent = new MigrationAgent(prep.Llm, tools, pipeline, fs, memory, contextManager, prep.EffectiveOptions, agentLogger);
+                    var agent = new MigrationAgent(prep.Router, tools, pipeline, fs, memory, contextManager, prep.EffectiveOptions, agentLogger);
                     AgentRunResult agentRes = await agent.RunAsync(prep.Request, prep.Payload.Goal, new AutoApproveGate(), prep.RunId, tracePath, token);
                     return new
                     {
@@ -551,7 +572,7 @@ public static class WebServer
                 {
                     type = "started",
                     runId = prep.RunId,
-                    mode = prep.Llm is not null ? "agent" : "migrate",
+                    mode = prep.Router is not null ? "agent" : "migrate",
                     database = prep.Request.DatabaseName,
                     solutionName = prep.Request.SolutionName,
                     dryRun = prep.DryRun
@@ -655,7 +676,7 @@ public static class WebServer
         string RunOutputDir,
         bool DryRun,
         object ConnectionTarget,
-        ILlmClient? Llm,
+        IModelRouter? Router,
         AgentOptions? EffectiveOptions);
 
     private static void TryCleanupBuildArtifactsAndOldRuns(string runsRoot, string currentRunDir, int keepCount)

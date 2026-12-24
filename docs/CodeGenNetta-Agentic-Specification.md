@@ -23,8 +23,8 @@ Originally a single-purpose 526-line deterministic CLI utility, CodeGenNetta has
 
 1. **Tool & Interface Design** — 25 strongly typed, runtime JSON Schema–validated tools with risk tiers, human-in-the-loop (HITL) approval gates, and a Model Context Protocol (MCP) JSON-RPC 2.0 server (`2024-11-05`).
 2. **Context & Memory** — 3-tier memory (pinned working memory, resumable episodic checkpoints/JSONL logs, and IDF-ranked semantic long-term memory) plus atomic-turn-preserving progressive compaction.
-3. **Orchestration & Logic** — A supervisor agent coordinating 4 least-privilege specialist sub-agents, hybrid parallel/sequential tool dispatch, explicit persisted planning, loop/token-budget guardrails, post-run reflection, and a resumable zero-LLM deterministic fallback pipeline.
-4. **Observability & Tracing** — OpenTelemetry `ActivitySource` spans with GenAI semantic attributes, 11 `Meter` counters/histograms, optional OTLP export, zero-infrastructure redacted JSONL local traces, structured run reports with USD cost estimation, and real-time Server-Sent Events (SSE) progress streaming.
+3. **Orchestration & Logic** — A supervisor agent coordinating 4 least-privilege specialist sub-agents, **dynamic 3-tier complexity-based model routing** (`Fast` / `Balanced` / `Reasoning` with failure escalation, budget-aware downgrade, and automatic HTTP-error fallback), hybrid parallel/sequential tool dispatch, explicit persisted planning, loop/token-budget guardrails, post-run reflection, and a resumable zero-LLM deterministic fallback pipeline.
+4. **Observability & Tracing** — OpenTelemetry `ActivitySource` spans with GenAI & routing semantic attributes, 12 `Meter` counters/histograms, optional OTLP export, zero-infrastructure redacted JSONL local traces, structured run reports with per-model USD cost estimation, and real-time Server-Sent Events (SSE) progress streaming.
 5. **Infrastructure & CI/CD** — Clean 3-project solution (`src`, `tests`, `evals`), pinned .NET SDK and tools, multi-stage `Dockerfile` with pre-warmed NuGet cache, Google Cloud Run `gen2` deployment secured behind Identity-Aware Proxy (IAP), and cross-platform GitHub Actions CI (`ubuntu-latest`, `windows-latest`, and Docker smoke checks).
 
 ---
@@ -57,7 +57,8 @@ flowchart TD
     Web --> Pipe
     Web --> Mcp
 
-    Agent <--> Llm["ILlmClient (Gemini / OpenAI-Compatible)"]
+    Agent <--> Router["IModelRouter (Fast / Balanced / Reasoning)"]
+    Router <--> Llm["ILlmClient (Gemini / OpenAI-Compatible)"]
     Agent <--> Ctx["ContextManager (Token Budget + Compaction)"]
     Agent <--> Mem["JsonMemoryStore (3-Tier Memory & Checkpoints)"]
     Agent --> Spec["4 Least-Privilege Specialists"]
@@ -93,7 +94,7 @@ CodeGenNetta/
 │   ├── Configuration/                     # AgentOptions.cs, CliParser.cs
 │   ├── Generation/                        # MigrationPipeline.cs, MigrationRequest.cs, ModelAnalyzer.cs, ModelEnricher.cs, Templates.cs
 │   ├── Infrastructure/                    # FileSystem.cs, ProcessRunner.cs
-│   ├── Llm/                               # ILlmClient.cs, LlmModels.cs, GeminiLlmClient.cs, OpenAiCompatibleLlmClient.cs, LlmClientFactory.cs
+│   ├── Llm/                               # ILlmClient.cs, LlmModels.cs, ModelRouter.cs, GeminiLlmClient.cs, OpenAiCompatibleLlmClient.cs, LlmClientFactory.cs
 │   ├── Mcp/                               # McpServer.cs
 │   ├── Memory/                            # IMemoryStore.cs, JsonMemoryStore.cs, ContextManager.cs, MemoryModels.cs
 │   ├── Observability/                     # Telemetry.cs, JsonlTraceExporter.cs, RunReport.cs
@@ -102,8 +103,8 @@ CodeGenNetta/
 │   ├── Web/                               # WebServer.cs, DashboardHtml.cs
 │   ├── Program.cs
 │   └── CodeGenNetta.csproj
-├── tests/CodeGenNetta.Tests/              # 46 xUnit test cases across 9 test files
-├── evals/CodeGenNetta.Evals/              # 12 golden-trajectory offline agent evaluations (E01–E12)
+├── tests/CodeGenNetta.Tests/              # 55 xUnit test cases across 10 test files
+├── evals/CodeGenNetta.Evals/              # 13 golden-trajectory offline agent evaluations (E01–E13)
 ├── Dockerfile                             # Multi-stage .NET 8 SDK image with pre-warmed NuGet cache
 ├── CodeGenNetta.sln
 ├── appsettings.json
@@ -137,11 +138,16 @@ CodeGenNetta/
 - **Budget & Cancellation:** Enforces `MaxTurns = 30`, `MaxTokenBudget = 120,000`, `CancellationToken` (`Ctrl+C` or client disconnect), and per-command timeouts (`CommandTimeoutSeconds = 300`) with full process-tree termination.
 - **Post-Run Reflection:** When `EnableReflection = true`, runs a best-effort reflection pass (`agent.reflect` span) to distill novel database quirks or compiler fixes into durable long-term memory entries.
 
-### Provider-Agnostic LLM Layer (`src/CodeGenNetta/Llm/`)
+### Provider-Agnostic LLM Layer & Dynamic Model Routing (`src/CodeGenNetta/Llm/`)
 
-- **`GeminiLlmClient`:** Native REST client for Google Gemini (`GEMINI_API_KEY`, default `gemini-2.5-flash`), strips unsupported JSON Schema `additionalProperties` fields on outbound declarations, and retries HTTP `429`/`5xx` with exponential backoff.
-- **`OpenAiCompatibleLlmClient`:** Native Chat Completions REST client (`OPENAI_API_KEY`, default `gpt-4o-mini`, configurable `OpenAiBaseUrl` for OpenAI, OpenRouter, LiteLLM, vLLM, or Ollama) with exponential-backoff retry on `429`/`5xx`.
-- **`LlmClientFactory`:** Resolves `Provider` (`auto` | `gemini` | `openai`), picking Gemini when `GEMINI_API_KEY` is configured and falling back cleanly to `migrate` when `--fallback` is enabled.
+- **`ComplexityModelRouter` (`ModelRouter.cs`):** Implements `IModelRouter` to dynamically score each LLM turn (`0`–`100`) and select among three tiers:
+  - **`Fast` (`score < 40`):** `gemini-2.5-flash-lite` / `gpt-4.1-nano` — bounded `compactor` & `reflector` summaries, routine `code_scaffolder` turns, and healthy post-plan `supervisor` execution turns.
+  - **`Balanced` (`40–69`):** `gemini-2.5-flash` / `gpt-4o-mini` — `schema_analyst`, `test_auditor`, moderate context pressure (`>= 45%`), and escalated single-failure turns.
+  - **`Reasoning` (`>= 70`):** `gemini-2.5-pro` / `gpt-4o` — `supervisor` initial planning / post-failure replanning, `build_repair`, repeated failure streaks (`>= 2`), and large schemas (`>= 20` models) with complex diagnostic keywords (`CS####`, `circular`, `composite`, `keyless`, `trigger`, etc.).
+  - **Safeguards:** Budget-aware downgrade (`>= 85%` token usage with no failures steps down one tier except `BuildRepair`); automatic fallback to `DefaultClient` (`Balanced`) on `HttpRequestException` (e.g. quota/404); explicit `--model` pins all tiers unless `--model-fast` / `--model-reasoning` are also supplied; `--no-model-routing` disables routing.
+- **`GeminiLlmClient`:** Native REST client for Google Gemini (`GEMINI_API_KEY`, default tiers `gemini-2.5-flash-lite` / `gemini-2.5-flash` / `gemini-2.5-pro`), strips unsupported JSON Schema `additionalProperties` fields on outbound declarations, and retries HTTP `429`/`5xx` with exponential backoff.
+- **`OpenAiCompatibleLlmClient`:** Native Chat Completions REST client (`OPENAI_API_KEY`, default tiers `gpt-4.1-nano` / `gpt-4o-mini` / `gpt-4o`, configurable `OpenAiBaseUrl` for OpenAI, OpenRouter, LiteLLM, vLLM, or Ollama) with exponential-backoff retry on `429`/`5xx`.
+- **`LlmClientFactory`:** Resolves `Provider` (`auto` | `gemini` | `openai`), constructs the 3-tier `IModelRouter` via `TryCreateRouter` (sharing one `HttpClient`), and falls back cleanly to `migrate` when `--fallback` is enabled.
 
 ---
 
@@ -292,12 +298,12 @@ Hosted by ASP.NET Core Kestrel Minimal API (`src/CodeGenNetta/Web/WebServer.cs`)
 
 ## 9. Observability, Tracing & Cost Accounting
 
-- **OpenTelemetry Spans (`Telemetry.ActivitySource`):** `agent.run`, `agent.turn`, `agent.delegate`, `agent.compact`, `agent.reflect`, `llm.complete`, `tool.execute`, `pipeline.migrate`, `pipeline.step.*`. Tagged with `agent.run_id` (plus baggage), `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.tool.name`, `tool.risk_level`, `tool.idempotent`, and `tool.success`.
-- **OpenTelemetry Metrics (`Telemetry.Meter` — 11 instruments):**
-  - Counters: `codegennetta.agent.runs`, `codegennetta.agent.turns`, `codegennetta.llm.calls`, `gen_ai.client.token.usage.input` (`{token}`), `gen_ai.client.token.usage.output` (`{token}`), `codegennetta.tool.calls`, `codegennetta.context.compactions`, `codegennetta.agent.delegations`, `codegennetta.guardrail.blocks`.
+- **OpenTelemetry Spans (`Telemetry.ActivitySource`):** `agent.run`, `agent.turn`, `agent.delegate`, `agent.compact`, `agent.reflect`, `llm.complete`, `tool.execute`, `pipeline.migrate`, `pipeline.step.*`. Tagged with `agent.run_id` (plus baggage), `gen_ai.system`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.tool.name`, `llm.routing.*` (`enabled`, `tier`, `task_kind`, `complexity_score`, `reason`, `escalated`, `downgraded`, `fallback_used`, `fallback_from`), `tool.risk_level`, `tool.idempotent`, and `tool.success`.
+- **OpenTelemetry Metrics (`Telemetry.Meter` — 12 instruments):**
+  - Counters: `codegennetta.agent.runs`, `codegennetta.agent.turns`, `codegennetta.llm.calls`, `codegennetta.llm.routings`, `gen_ai.client.token.usage.input` (`{token}`), `gen_ai.client.token.usage.output` (`{token}`), `codegennetta.tool.calls`, `codegennetta.context.compactions`, `codegennetta.agent.delegations`, `codegennetta.guardrail.blocks`.
   - Histograms: `gen_ai.client.operation.duration` (`ms`), `codegennetta.tool.duration` (`ms`).
 - **Exporters:** Optional OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`) plus always-on zero-infra `JsonlTraceExporter` writing redacted `SpanRecord` lines to `.codegennetta/traces/<runId>.jsonl` (filtered by `agent.run_id` and viewable via `trace latest` or the dashboard **Runs & Traces** tab).
-- **Offline Cost Estimation (`Telemetry.EstimateCostUsd`):** Approximate USD per 1M tokens — `gemini-2.5-flash` ($0.15 / $0.60), `gemini-2.5-pro` ($1.25 / $10.00), `gemini-2.0-flash` ($0.10 / $0.40), `gpt-4o-mini` ($0.15 / $0.60), `gpt-4o` ($2.50 / $10.00), `gpt-4.1-mini` ($0.40 / $1.60), default ($0.50 / $1.50).
+- **Offline Per-Model Cost Estimation (`Telemetry.EstimateCostUsd`):** Summed per actual routed model inside `RunReport.ModelUsage` (alongside `RunReport.RoutingDecisions`, `ModelEscalations`, `ModelDowngrades`, and `ModelFallbacks`). Approximate USD per 1M tokens: `gemini-2.5-flash-lite` ($0.10 / $0.40), `gemini-2.5-flash` ($0.15 / $0.60), `gemini-2.5-pro` ($1.25 / $10.00), `gemini-2.0-flash-lite` ($0.075 / $0.30), `gemini-2.0-flash` ($0.10 / $0.40), `gpt-4.1-nano` ($0.10 / $0.40), `gpt-4.1-mini` ($0.40 / $1.60), `gpt-4.1` ($2.00 / $8.00), `gpt-4o-mini` ($0.15 / $0.60), `gpt-4o` ($2.50 / $10.00), default ($0.50 / $1.50).
 - **Structured Logging:** `--json-logs` / `JsonLogs: true` emits single-line ISO-8601 JSON logs; MCP stdio mode routes all logs to `stderr`.
 
 ---
@@ -329,15 +335,15 @@ Default `AgentOptions` (`appsettings.json`): `Provider=auto`, `GeminiModel=gemin
 
 Triggered on `push` / `pull_request` to `main`/`master` and `workflow_dispatch`, with `permissions: contents: read` and Node 24 actions (`actions/checkout@v6`, `actions/setup-dotnet@v5`, `actions/upload-artifact@v6`, `docker/setup-buildx-action@v4`, `docker/build-push-action@v7`):
 
-1. **`Build, Test & Agent Evals` (`ubuntu-latest` & `windows-latest`):** `dotnet restore` (with NuGet audit), `dotnet tool restore`, `dotnet build -c Release --no-restore`, `dotnet test` with Cobertura coverage, minimum line-coverage gate (`>= 70%` on Ubuntu), live MCP stdio `initialize` handshake verification, 12-case `CodeGenNetta.Evals` benchmark, and artifact upload.
+1. **`Build, Test & Agent Evals` (`ubuntu-latest` & `windows-latest`):** `dotnet restore` (with NuGet audit), `dotnet tool restore`, `dotnet build -c Release --no-restore`, `dotnet test` with Cobertura coverage, minimum line-coverage gate (`>= 70%` on Ubuntu), live MCP stdio `initialize` handshake verification, 13-case `CodeGenNetta.Evals` benchmark, and artifact upload.
 2. **`Docker Build & Smoke Run` (`ubuntu-latest`, depends on matrix):** Builds `codegennetta:ci` via Buildx with GHA caching, then runs live smoke tests for `version`, `doctor`, `aspnet-codegenerator -h` (`--no-build`), `memory seed/search`, `migrate --dry-run`, `history`, `trace latest`, `mcp initialize`, and the `serve` HTTP server (`/healthz`, `/api/tools`, `/api/spec/md`, `/api/spec/pdf`, `POST /api/runs/stream`, and `POST /mcp`).
 
 ---
 
 ## 11. Testing & Agent Evaluation Suite
 
-- **Unit & Integration Tests (`tests/CodeGenNetta.Tests`):** **46 xUnit test cases** (36 `[Fact]` + 10 `[InlineData]` rows) across `SecurityTests`, `InfrastructureTests`, `ModelAndTemplateTests`, `MemoryAndContextTests`, `LlmClientTests`, `ToolAndMcpTests`, `MigrationPipelineTests`, `MigrationAgentTests`, and `CliAndProgramTests`. (Latest verified CI Run #12 coverage prior to this spec release: **73.5%** line coverage.)
-- **Offline Golden-Trajectory Evals (`evals/CodeGenNetta.Evals` — 12/12 passing):**
+- **Unit & Integration Tests (`tests/CodeGenNetta.Tests`):** **55 xUnit test cases** (45 `[Fact]` + 10 `[InlineData]` rows) across 10 files (`SecurityTests`, `InfrastructureTests`, `ModelAndTemplateTests`, `MemoryAndContextTests`, `LlmClientTests`, `ModelRouterTests`, `ToolAndMcpTests`, `MigrationPipelineTests`, `MigrationAgentTests`, and `CliAndProgramTests`).
+- **Offline Golden-Trajectory Evals (`evals/CodeGenNetta.Evals` — 13 cases):**
 
 | ID | Rubric Category | Scenario |
 |---|---|---|
@@ -353,6 +359,7 @@ Triggered on `push` / `pull_request` to `main`/`master` and `workflow_dispatch`,
 | `E10` | Context & Memory | Cross-session semantic memory recall injects learned database note |
 | `E11` | Context & Memory | Context compaction evicts old turns while keeping pinned goal & tool pairs |
 | `E12` | Observability & Tracing | Secret redaction scrubs passwords across prompts, traces, checkpoints & reports |
+| `E13` | Orchestration & Logic | Dynamic model routing selects `Fast`/`Balanced`/`Reasoning` by complexity and escalates on failure |
 
 ---
 
@@ -362,9 +369,9 @@ Triggered on `push` / `pull_request` to `main`/`master` and `workflow_dispatch`,
 |---|---|---|
 | **Tool & Interface Design** | **Met** | 25 typed tools, runtime `ToolArgumentValidator`, `ReadOnly`/`Mutating`/`Destructive` tiers, `IApprovalGate`, `PathGuard`, `InputValidator`, `ArgumentList` execution, MCP `2024-11-05` server (stdio + HTTP, 24 tools + annotations + 2 resources + 2 prompts), `E06`–`E09` |
 | **Context & Memory** | **Met** | 3-tier `JsonMemoryStore` (working/episodic/semantic), 6 seeded SQL 2014 rules, IDF/tag/scope/recency ranking, atomic checkpoints + `--resume`, atomic-turn-preserving compaction with LLM/extractive fallback, head/tail tool output truncation, `E10`–`E11` |
-| **Orchestration & Logic** | **Met** | Supervisor + 4 least-privilege specialists, persisted `MigrationPlan`, hybrid parallel/sequential dispatch, stuck-loop/budget/depth/timeout guardrails, provider-agnostic Gemini + OpenAI clients with retry, post-run reflection, deterministic `migrate` fallback, `E01`–`E05` |
-| **Observability & Tracing** | **Met** | OpenTelemetry `ActivitySource` + 11 `Meter` instruments + GenAI tags, optional OTLP export, zero-infra `JsonlTraceExporter`, ASCII trace tree viewer, structured `RunReport` with USD cost estimate, `--json-logs`, SSE live streaming, `SecretRedactor`, `E12` |
-| **Infrastructure & CI/CD** | **Met** | Clean 3-project `.NET 8` solution (`TreatWarningsAsErrors`), pinned SDK/tools, multi-stage `Dockerfile` with pre-warmed NuGet cache, Cloud Run `gen2` + IAP deployment, cross-platform GitHub Actions CI with coverage floor, 12-case evals, MCP handshake, and live Docker smoke checks |
+| **Orchestration & Logic** | **Met** | Supervisor + 4 least-privilege specialists, **dynamic 3-tier complexity-based model routing** (`ComplexityModelRouter` with escalation, budget downgrade, and HTTP fallback), persisted `MigrationPlan`, hybrid parallel/sequential dispatch, stuck-loop/budget/depth/timeout guardrails, provider-agnostic Gemini + OpenAI clients with retry, post-run reflection, deterministic `migrate` fallback, `E01`–`E05` & `E13` |
+| **Observability & Tracing** | **Met** | OpenTelemetry `ActivitySource` + 12 `Meter` instruments + GenAI & `llm.routing.*` tags, optional OTLP export, zero-infra `JsonlTraceExporter`, ASCII trace tree viewer, structured `RunReport` with per-model USD cost & routing breakdown, `--json-logs`, SSE live streaming, `SecretRedactor`, `E12` |
+| **Infrastructure & CI/CD** | **Met** | Clean 3-project `.NET 8` solution (`TreatWarningsAsErrors`), pinned SDK/tools, multi-stage `Dockerfile` with pre-warmed NuGet cache, Cloud Run `gen2` + IAP deployment, cross-platform GitHub Actions CI with coverage floor, 13-case evals, MCP handshake, and live Docker smoke checks |
 
 ### Known Limitations & Future Enhancements
 - **Ephemeral Cloud Run storage:** Runs, memories, and traces are stored in `/tmp/.codegennetta` unless mounted to persistent storage (e.g., Cloud Storage FUSE / Firestore / Cloud SQL).

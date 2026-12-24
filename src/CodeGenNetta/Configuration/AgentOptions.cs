@@ -5,8 +5,13 @@ public sealed class AgentOptions
     public const string SectionName = "CodeGenNetta";
 
     public string Provider { get; set; } = "auto";
+    public bool EnableModelRouting { get; set; } = true;
+    public string GeminiFastModel { get; set; } = "gemini-2.5-flash-lite";
     public string GeminiModel { get; set; } = "gemini-2.5-flash";
+    public string GeminiReasoningModel { get; set; } = "gemini-2.5-pro";
+    public string OpenAiFastModel { get; set; } = "gpt-4.1-nano";
     public string OpenAiModel { get; set; } = "gpt-4o-mini";
+    public string OpenAiReasoningModel { get; set; } = "gpt-4o";
     public string OpenAiBaseUrl { get; set; } = "https://api.openai.com/v1";
     public int MaxTurns { get; set; } = 30;
     public int MaxSpecialistTurns { get; set; } = 10;

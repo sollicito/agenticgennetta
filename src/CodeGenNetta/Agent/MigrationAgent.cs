@@ -15,7 +15,7 @@ namespace CodeGenNetta.Agent;
 
 public sealed class MigrationAgent
 {
-    private readonly ILlmClient _llm;
+    private readonly IModelRouter _router;
     private readonly ToolRegistry _tools;
     private readonly MigrationPipeline _pipeline;
     private readonly IFileSystem _fs;
@@ -30,12 +30,18 @@ public sealed class MigrationAgent
         public int LlmCalls;
         public int InputTokens;
         public int OutputTokens;
+        public double EstimatedCostUsd;
+        public int ModelEscalations;
+        public int ModelDowngrades;
+        public int ModelFallbacks;
         public int ToolCalls;
         public int ToolFailures;
         public int Delegations;
         public int Compactions;
         public int GuardrailBlocks;
         public int TotalTokens => InputTokens + OutputTokens;
+        public readonly Dictionary<string, ModelUsageSummary> ModelUsage = new(StringComparer.OrdinalIgnoreCase);
+        public readonly List<RoutingDecisionRecord> RoutingDecisions = [];
         public readonly List<string> Warnings = [];
         public readonly List<string> Errors = [];
         public readonly List<StepOutcome> Steps = [];
@@ -51,8 +57,21 @@ public sealed class MigrationAgent
         ContextManager contextManager,
         AgentOptions options,
         ILogger<MigrationAgent> logger)
+        : this(ComplexityModelRouter.Single(llm), tools, pipeline, fs, memory, contextManager, options, logger)
     {
-        _llm = llm;
+    }
+
+    public MigrationAgent(
+        IModelRouter router,
+        ToolRegistry tools,
+        MigrationPipeline pipeline,
+        IFileSystem fs,
+        IMemoryStore memory,
+        ContextManager contextManager,
+        AgentOptions options,
+        ILogger<MigrationAgent> logger)
+    {
+        _router = router;
         _tools = tools;
         _pipeline = pipeline;
         _fs = fs;
@@ -75,17 +94,22 @@ public sealed class MigrationAgent
         IApprovalGate gate = new PolicyApprovalGate(approvalGate ?? new AutoApproveGate());
         var counters = new RunCounters();
 
+        ILlmClient defaultClient = _router.DefaultClient;
         using Activity? rootSpan = Telemetry.ActivitySource.StartActivity("agent.run");
         rootSpan?.SetTag("agent.run_id", effectiveRunId);
         rootSpan?.SetBaggage("agent.run_id", effectiveRunId);
         rootSpan?.SetTag("agent.role", SpecialistRoles.Supervisor.Name);
-        rootSpan?.SetTag("gen_ai.system", _llm.ProviderName);
-        rootSpan?.SetTag("gen_ai.request.model", _llm.ModelName);
+        rootSpan?.SetTag("gen_ai.system", defaultClient.ProviderName);
+        rootSpan?.SetTag("gen_ai.request.model", defaultClient.ModelName);
+        rootSpan?.SetTag("llm.routing.enabled", _router.IsRoutingEnabled);
+        rootSpan?.SetTag("llm.routing.fast_model", _router.GetClient(ModelTier.Fast).ModelName);
+        rootSpan?.SetTag("llm.routing.balanced_model", defaultClient.ModelName);
+        rootSpan?.SetTag("llm.routing.reasoning_model", _router.GetClient(ModelTier.Reasoning).ModelName);
         rootSpan?.SetTag("migration.database", request.DatabaseName);
         rootSpan?.SetTag("migration.solution", request.SolutionName);
         rootSpan?.SetTag("migration.dry_run", request.DryRun);
 
-        Telemetry.AgentRuns.Add(1, new KeyValuePair<string, object?>("provider", _llm.ProviderName));
+        Telemetry.AgentRuns.Add(1, new KeyValuePair<string, object?>("provider", defaultClient.ProviderName));
 
         await _memory.SeedDefaultsIfEmptyAsync(ct);
 
@@ -117,6 +141,7 @@ public sealed class MigrationAgent
         {
             counters.InputTokens = resumed.InputTokens;
             counters.OutputTokens = resumed.OutputTokens;
+            counters.EstimatedCostUsd = Telemetry.EstimateCostUsd(defaultClient.ModelName, resumed.InputTokens, resumed.OutputTokens);
             messages.Add(ChatMessage.User("Resuming from saved checkpoint. Review the pinned plan and prior summary, then continue until verified."));
         }
 
@@ -149,6 +174,7 @@ public sealed class MigrationAgent
             counters,
             maxTurns: _options.MaxTurns,
             persistCheckpoints: true,
+            promptHint: goal,
             ct: ct);
 
         // Optional post-run reflection to consolidate lessons into long-term memory
@@ -170,11 +196,14 @@ public sealed class MigrationAgent
             rootSpan?.SetStatus(ActivityStatusCode.Error, stopReason);
         }
 
-        double cost = Math.Round(Telemetry.EstimateCostUsd(_llm.ModelName, counters.InputTokens, counters.OutputTokens), 6);
+        double cost = Math.Round(counters.EstimatedCostUsd, 6);
         rootSpan?.SetTag("gen_ai.usage.input_tokens", counters.InputTokens);
         rootSpan?.SetTag("gen_ai.usage.output_tokens", counters.OutputTokens);
         rootSpan?.SetTag("agent.turns", counters.Turns);
         rootSpan?.SetTag("agent.stop_reason", stopReason);
+        rootSpan?.SetTag("llm.routing.escalations", counters.ModelEscalations);
+        rootSpan?.SetTag("llm.routing.downgrades", counters.ModelDowngrades);
+        rootSpan?.SetTag("llm.routing.fallbacks", counters.ModelFallbacks);
 
         var report = new RunReport
         {
@@ -183,8 +212,12 @@ public sealed class MigrationAgent
             Database = request.DatabaseName,
             OutputName = request.SolutionName,
             OutputDirectory = request.OutputDirectory,
-            Provider = _llm.ProviderName,
-            Model = _llm.ModelName,
+            Provider = defaultClient.ProviderName,
+            Model = defaultClient.ModelName,
+            ModelRoutingEnabled = _router.IsRoutingEnabled,
+            ModelEscalations = counters.ModelEscalations,
+            ModelDowngrades = counters.ModelDowngrades,
+            ModelFallbacks = counters.ModelFallbacks,
             Status = status,
             StopReason = stopReason,
             Summary = SecretRedactor.Redact(finalMessage),
@@ -195,6 +228,11 @@ public sealed class MigrationAgent
             InputTokens = counters.InputTokens,
             OutputTokens = counters.OutputTokens,
             EstimatedCostUsd = cost,
+            ModelUsage = counters.ModelUsage.ToDictionary(
+                kv => kv.Key,
+                kv => kv.Value with { EstimatedCostUsd = Math.Round(kv.Value.EstimatedCostUsd, 6) },
+                StringComparer.OrdinalIgnoreCase),
+            RoutingDecisions = [.. counters.RoutingDecisions],
             ToolCalls = counters.ToolCalls,
             ToolFailures = counters.ToolFailures,
             Delegations = counters.Delegations,
@@ -263,6 +301,7 @@ public sealed class MigrationAgent
             counters,
             maxTurns: _options.MaxSpecialistTurns,
             persistCheckpoints: false,
+            promptHint: task,
             ct: ct);
 
         // Propagate discovered models back to supervisor
@@ -290,10 +329,12 @@ public sealed class MigrationAgent
         RunCounters counters,
         int maxTurns,
         bool persistCheckpoints,
+        string? promptHint,
         CancellationToken ct)
     {
         IReadOnlyList<ToolDefinition> toolDefs = _tools.GetDefinitions(role.AllowedTools);
         var consecutiveFailureCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        bool previousTurnHadFailure = false;
         bool nudgeInjected = false;
 
         for (int turn = 1; turn <= maxTurns; turn++)
@@ -339,12 +380,37 @@ public sealed class MigrationAgent
                     role.Name, compaction.EvictedCount, compaction.EstimatedTokensBefore, compaction.EstimatedTokensAfter);
             }
 
+            bool hasActivePlan = toolCtx.ActivePlan is { Steps.Count: > 0 };
+            int maxConsecutiveFailures = consecutiveFailureCounts.Count == 0 ? 0 : consecutiveFailureCounts.Values.Max();
+            int estimatedContextTokens = ContextManager.EstimateTokens(dynamicSystem, messages);
+            int currentTokens;
+            lock (counters.Sync) { currentTokens = counters.TotalTokens; }
+
+            var routingContext = new RoutingContext(
+                RoleName: role.Name,
+                TaskKind: ClassifyTaskKind(role, turn, hasActivePlan, previousTurnHadFailure),
+                Turn: turn,
+                HasActivePlan: hasActivePlan,
+                EstimatedContextTokens: estimatedContextTokens,
+                MaxContextTokens: _options.MaxContextTokens,
+                ToolCount: toolDefs.Count,
+                ScopedModelCount: toolCtx.ScopedModels.Count,
+                ConsecutiveFailures: maxConsecutiveFailures,
+                PreviousTurnHadFailure: previousTurnHadFailure,
+                TokensUsed: currentTokens,
+                MaxTokenBudget: _options.MaxTokenBudget,
+                PreferredTier: role.Name.Equals(SpecialistRoles.Supervisor.Name, StringComparison.OrdinalIgnoreCase) ? null : role.DefaultTier,
+                PromptHint: promptHint);
+
             LlmResponse response;
+            RoutingDecision routingDecision;
+            bool fallbackUsed;
             try
             {
-                response = await CallLlmWithSpanAsync(
+                (response, routingDecision, fallbackUsed) = await CallLlmWithSpanAsync(
                     new LlmRequest(dynamicSystem, [.. messages], toolDefs, role.Temperature),
                     role.Name,
+                    routingContext,
                     toolCtx.RunId,
                     counters,
                     ct);
@@ -357,6 +423,12 @@ public sealed class MigrationAgent
                 return ("failed", "llm_error", err);
             }
 
+            string effectiveTier = (fallbackUsed ? ModelTier.Balanced : routingDecision.Tier).ToString().ToLowerInvariant();
+            string effectiveModel = string.IsNullOrWhiteSpace(response.Model) ? routingDecision.Model : response.Model;
+            turnSpan?.SetTag("gen_ai.request.model", effectiveModel);
+            turnSpan?.SetTag("llm.routing.tier", effectiveTier);
+            turnSpan?.SetTag("llm.routing.complexity_score", routingDecision.ComplexityScore);
+
             string safeAssistantContent = SecretRedactor.Redact(response.Content);
             var assistantMsg = ChatMessage.Assistant(safeAssistantContent, response.ToolCalls.ToList());
             messages.Add(assistantMsg);
@@ -368,6 +440,9 @@ public sealed class MigrationAgent
                     type = "assistant",
                     role = role.Name,
                     turn,
+                    model = effectiveModel,
+                    tier = effectiveTier,
+                    complexityScore = routingDecision.ComplexityScore,
                     content = safeAssistantContent,
                     toolCalls = response.ToolCalls.Select(t => t.Name).ToArray(),
                     inputTokens = response.Usage.InputTokens,
@@ -390,6 +465,7 @@ public sealed class MigrationAgent
             // Dispatch ReadOnly batches in parallel; Mutating/Destructive tools sequentially for safety
             List<(ToolCall Call, ToolResult Result, double DurationMs)> results =
                 await DispatchToolCallsAsync(response.ToolCalls, toolCtx, gate, role.AllowedTools, ct);
+            previousTurnHadFailure = results.Any(r => !r.Result.Success);
 
             bool stuckTriggered = false;
             string? stuckSignature = null;
@@ -501,51 +577,172 @@ public sealed class MigrationAgent
         return results;
     }
 
-    private async Task<LlmResponse> CallLlmWithSpanAsync(
+    private async Task<(LlmResponse Response, RoutingDecision Decision, bool FallbackUsed)> CallLlmWithSpanAsync(
         LlmRequest request,
         string roleName,
+        RoutingContext routingContext,
         string runId,
         RunCounters counters,
         CancellationToken ct)
     {
+        RoutingDecision decision = _router.Select(routingContext);
+        ILlmClient activeClient = decision.Client;
+        bool fallbackUsed = false;
+
         using Activity? span = Telemetry.ActivitySource.StartActivity("llm.complete");
         span?.SetTag("agent.run_id", runId);
         span?.SetTag("agent.role", roleName);
-        span?.SetTag("gen_ai.system", _llm.ProviderName);
-        span?.SetTag("gen_ai.request.model", _llm.ModelName);
+        span?.SetTag("gen_ai.system", activeClient.ProviderName);
+        span?.SetTag("gen_ai.request.model", activeClient.ModelName);
+        span?.SetTag("llm.routing.tier", decision.Tier.ToString().ToLowerInvariant());
+        span?.SetTag("llm.routing.task_kind", routingContext.TaskKind.ToString());
+        span?.SetTag("llm.routing.complexity_score", decision.ComplexityScore);
+        span?.SetTag("llm.routing.reason", decision.Reason);
+        span?.SetTag("llm.routing.escalated", decision.WasEscalated);
+        span?.SetTag("llm.routing.downgraded", decision.WasDowngraded);
+        span?.SetTag("llm.routing.fallback_used", false);
         span?.SetTag("llm.message_count", request.Messages.Count);
         span?.SetTag("llm.tool_count", request.Tools.Count);
 
         var sw = Stopwatch.StartNew();
-        LlmResponse response = await _llm.CompleteAsync(request, ct);
+        LlmResponse response;
+        try
+        {
+            response = await activeClient.CompleteAsync(request, ct);
+        }
+        catch (HttpRequestException ex) when (!ct.IsCancellationRequested &&
+                                              !decision.IsPinnedOverride &&
+                                              !activeClient.ModelName.Equals(_router.DefaultClient.ModelName, StringComparison.OrdinalIgnoreCase))
+        {
+            fallbackUsed = true;
+            string failedModel = activeClient.ModelName;
+            activeClient = _router.DefaultClient;
+            span?.SetTag("llm.routing.fallback_from", failedModel);
+            span?.SetTag("llm.routing.fallback_used", true);
+            span?.SetTag("llm.routing.tier", ModelTier.Balanced.ToString().ToLowerInvariant());
+            span?.SetTag("gen_ai.request.model", activeClient.ModelName);
+            _logger.LogWarning(
+                "Model routing fallback for {Role} ({Tier}): {FailedModel} failed ({Error}); retrying with default {FallbackModel}",
+                roleName, decision.Tier, failedModel, SecretRedactor.Redact(ex.Message), activeClient.ModelName);
+            response = await activeClient.CompleteAsync(request, ct);
+        }
         sw.Stop();
+
+        string actualModel = string.IsNullOrWhiteSpace(response.Model) ? activeClient.ModelName : response.Model;
+        string actualProvider = string.IsNullOrWhiteSpace(response.Provider) ? activeClient.ProviderName : response.Provider;
+        ModelTier effectiveTier = fallbackUsed ? ModelTier.Balanced : decision.Tier;
+        string tierTag = effectiveTier.ToString().ToLowerInvariant();
+        double callCost = Telemetry.EstimateCostUsd(actualModel, response.Usage.InputTokens, response.Usage.OutputTokens);
 
         lock (counters.Sync)
         {
             counters.LlmCalls++;
             counters.InputTokens += response.Usage.InputTokens;
             counters.OutputTokens += response.Usage.OutputTokens;
+            counters.EstimatedCostUsd += callCost;
+            if (decision.WasEscalated) counters.ModelEscalations++;
+            if (decision.WasDowngraded) counters.ModelDowngrades++;
+            if (fallbackUsed) counters.ModelFallbacks++;
+
+            if (counters.ModelUsage.TryGetValue(actualModel, out ModelUsageSummary? existing))
+            {
+                counters.ModelUsage[actualModel] = existing with
+                {
+                    Calls = existing.Calls + 1,
+                    InputTokens = existing.InputTokens + response.Usage.InputTokens,
+                    OutputTokens = existing.OutputTokens + response.Usage.OutputTokens,
+                    EstimatedCostUsd = existing.EstimatedCostUsd + callCost
+                };
+            }
+            else
+            {
+                counters.ModelUsage[actualModel] = new ModelUsageSummary(
+                    actualProvider,
+                    actualModel,
+                    tierTag,
+                    1,
+                    response.Usage.InputTokens,
+                    response.Usage.OutputTokens,
+                    callCost);
+            }
+
+            if (counters.RoutingDecisions.Count < 200)
+            {
+                string recordedReason = fallbackUsed
+                    ? $"{decision.Reason}; fallback_from={decision.Model}"
+                    : decision.Reason;
+                counters.RoutingDecisions.Add(new RoutingDecisionRecord(
+                    counters.LlmCalls,
+                    roleName,
+                    routingContext.TaskKind.ToString(),
+                    tierTag,
+                    actualModel,
+                    decision.ComplexityScore,
+                    decision.WasEscalated,
+                    decision.WasDowngraded,
+                    fallbackUsed,
+                    recordedReason));
+            }
         }
 
-        Telemetry.LlmCalls.Add(1, new KeyValuePair<string, object?>("provider", _llm.ProviderName));
-        Telemetry.LlmTokensInput.Add(response.Usage.InputTokens, new KeyValuePair<string, object?>("model", _llm.ModelName));
-        Telemetry.LlmTokensOutput.Add(response.Usage.OutputTokens, new KeyValuePair<string, object?>("model", _llm.ModelName));
-        Telemetry.LlmLatencyMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("provider", _llm.ProviderName));
+        if (decision.WasEscalated)
+        {
+            _logger.LogInformation(
+                "Escalated {Role} ({TaskKind}) to {Tier}/{Model} (score={Score}): {Reason}",
+                roleName, routingContext.TaskKind, tierTag, actualModel, decision.ComplexityScore, decision.Reason);
+        }
 
+        Telemetry.LlmCalls.Add(1,
+            new KeyValuePair<string, object?>("provider", actualProvider),
+            new KeyValuePair<string, object?>("tier", tierTag));
+        Telemetry.ModelRoutings.Add(1,
+            new KeyValuePair<string, object?>("tier", tierTag),
+            new KeyValuePair<string, object?>("task_kind", routingContext.TaskKind.ToString()),
+            new KeyValuePair<string, object?>("model", actualModel),
+            new KeyValuePair<string, object?>("escalated", decision.WasEscalated),
+            new KeyValuePair<string, object?>("fallback", fallbackUsed));
+        Telemetry.LlmTokensInput.Add(response.Usage.InputTokens, new KeyValuePair<string, object?>("model", actualModel));
+        Telemetry.LlmTokensOutput.Add(response.Usage.OutputTokens, new KeyValuePair<string, object?>("model", actualModel));
+        Telemetry.LlmLatencyMs.Record(sw.Elapsed.TotalMilliseconds, new KeyValuePair<string, object?>("provider", actualProvider));
+
+        span?.SetTag("gen_ai.response.model", actualModel);
         span?.SetTag("gen_ai.usage.input_tokens", response.Usage.InputTokens);
         span?.SetTag("gen_ai.usage.output_tokens", response.Usage.OutputTokens);
         span?.SetTag("gen_ai.response.finish_reason", response.FinishReason);
         span?.SetTag("llm.tool_calls_returned", response.ToolCalls.Count);
-        return response;
+        return (response, decision, fallbackUsed);
     }
+
+    private static LlmTaskKind ClassifyTaskKind(AgentRoleSpec role, int turn, bool hasActivePlan, bool previousTurnHadFailure) =>
+        role.Name switch
+        {
+            "schema_analyst" => LlmTaskKind.Analysis,
+            "code_scaffolder" => LlmTaskKind.Scaffolding,
+            "build_repair" => LlmTaskKind.BuildRepair,
+            "test_auditor" => LlmTaskKind.TestAudit,
+            "supervisor" => (turn == 1 || !hasActivePlan || previousTurnHadFailure)
+                ? LlmTaskKind.Planning
+                : LlmTaskKind.Execution,
+            _ => LlmTaskKind.Execution
+        };
 
     private async Task<string> SummarizeWithLlmAsync(string prompt, string runId, RunCounters counters, CancellationToken ct)
     {
         using Activity? span = Telemetry.ActivitySource.StartActivity("agent.compact");
         span?.SetTag("agent.run_id", runId);
-        LlmResponse res = await CallLlmWithSpanAsync(
+        int totalTokens;
+        lock (counters.Sync) { totalTokens = counters.TotalTokens; }
+        var routingCtx = new RoutingContext(
+            "compactor",
+            LlmTaskKind.Compaction,
+            EstimatedContextTokens: ContextManager.EstimateTokens(prompt),
+            MaxContextTokens: _options.MaxContextTokens,
+            TokensUsed: totalTokens,
+            MaxTokenBudget: _options.MaxTokenBudget);
+        (LlmResponse res, _, _) = await CallLlmWithSpanAsync(
             new LlmRequest("You produce terse, accurate factual summaries of migration tool execution logs. Never invent details.", [ChatMessage.User(prompt)], [], Temperature: 0.0, MaxOutputTokens: 400),
             "compactor",
+            routingCtx,
             runId,
             counters,
             ct);
@@ -565,9 +762,19 @@ public sealed class MigrationAgent
             using Activity? span = Telemetry.ActivitySource.StartActivity("agent.reflect");
             span?.SetTag("agent.run_id", runId);
             string prompt = $"Based on this completed migration of database '{request.DatabaseName}', extract 0 to 2 concise, reusable lessons (one per line, no secrets, no generic filler). Reply 'NONE' if nothing novel was learned.\n\nSummary:\n{finalSummary}\n\nPlan:\n{plan?.FormatMarkdown() ?? "(none)"}";
-            LlmResponse res = await CallLlmWithSpanAsync(
+            int totalTokens;
+            lock (counters.Sync) { totalTokens = counters.TotalTokens; }
+            var routingCtx = new RoutingContext(
+                "reflector",
+                LlmTaskKind.Reflection,
+                EstimatedContextTokens: ContextManager.EstimateTokens(prompt),
+                MaxContextTokens: _options.MaxContextTokens,
+                TokensUsed: totalTokens,
+                MaxTokenBudget: _options.MaxTokenBudget);
+            (LlmResponse res, _, _) = await CallLlmWithSpanAsync(
                 new LlmRequest("Extract only concrete, non-obvious, reusable engineering lessons. Reply NONE if none exist.", [ChatMessage.User(prompt)], [], Temperature: 0.0, MaxOutputTokens: 200),
                 "reflector",
+                routingCtx,
                 runId,
                 counters,
                 ct);

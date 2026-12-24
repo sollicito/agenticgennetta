@@ -42,4 +42,55 @@ public static class LlmClientFactory
             _ => (null, $"Unknown LLM provider '{provider}'. Expected: auto, gemini, or openai.")
         };
     }
+
+    public static (IModelRouter? Router, string? Error) TryCreateRouter(
+        AgentOptions options,
+        string? providerOverride = null,
+        string? modelOverride = null,
+        string? fastModelOverride = null,
+        string? reasoningModelOverride = null,
+        bool? disableModelRouting = null,
+        string? baseUrlOverride = null,
+        Func<string, string?>? getEnv = null,
+        HttpClient? httpClient = null)
+    {
+        HttpClient http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(Math.Max(5, options.LlmTimeoutSeconds)) };
+
+        (ILlmClient? balanced, string? err) = TryCreate(options, providerOverride, modelOverride, baseUrlOverride, getEnv, http);
+        if (balanced is null)
+        {
+            return (null, err);
+        }
+
+        // Explicit --model / API model override pins all tiers unless tier-specific overrides are also supplied
+        bool hasExplicitPin = !string.IsNullOrWhiteSpace(modelOverride) &&
+                              string.IsNullOrWhiteSpace(fastModelOverride) &&
+                              string.IsNullOrWhiteSpace(reasoningModelOverride);
+        bool routingEnabled = options.EnableModelRouting && !(disableModelRouting ?? false) && !hasExplicitPin;
+
+        if (!routingEnabled)
+        {
+            return (new ComplexityModelRouter(balanced, balanced, balanced, routingEnabled: false, isPinnedOverride: hasExplicitPin), null);
+        }
+
+        (string defaultFast, string defaultReasoning) = balanced.ProviderName switch
+        {
+            "gemini" => (options.GeminiFastModel, options.GeminiReasoningModel),
+            "openai" => (options.OpenAiFastModel, options.OpenAiReasoningModel),
+            _ => (balanced.ModelName, balanced.ModelName)
+        };
+
+        string fastModel = string.IsNullOrWhiteSpace(fastModelOverride) ? defaultFast : fastModelOverride.Trim();
+        string reasoningModel = string.IsNullOrWhiteSpace(reasoningModelOverride) ? defaultReasoning : reasoningModelOverride.Trim();
+
+        ILlmClient fast = fastModel.Equals(balanced.ModelName, StringComparison.OrdinalIgnoreCase)
+            ? balanced
+            : TryCreate(options, balanced.ProviderName, fastModel, baseUrlOverride, getEnv, http).Client ?? balanced;
+
+        ILlmClient reasoning = reasoningModel.Equals(balanced.ModelName, StringComparison.OrdinalIgnoreCase)
+            ? balanced
+            : TryCreate(options, balanced.ProviderName, reasoningModel, baseUrlOverride, getEnv, http).Client ?? balanced;
+
+        return (new ComplexityModelRouter(fast, balanced, reasoning, routingEnabled: true, isPinnedOverride: false), null);
+    }
 }

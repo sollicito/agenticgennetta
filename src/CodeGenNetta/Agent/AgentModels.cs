@@ -1,3 +1,4 @@
+using CodeGenNetta.Llm;
 using CodeGenNetta.Memory;
 using CodeGenNetta.Observability;
 
@@ -8,7 +9,8 @@ public sealed record AgentRoleSpec(
     string Description,
     string SystemPrompt,
     IReadOnlySet<string>? AllowedTools,
-    double Temperature = 0.1);
+    double Temperature = 0.1,
+    ModelTier DefaultTier = ModelTier.Balanced);
 
 public sealed record AgentRunResult(
     RunReport Report,
@@ -54,7 +56,8 @@ public static class SpecialistRoles
         {
             "inspect_workspace", "analyze_models", "read_file", "search_files", "search_memory"
         },
-        Temperature: 0.0);
+        Temperature: 0.0,
+        DefaultTier: ModelTier.Balanced);
 
     public static readonly AgentRoleSpec CodeScaffolder = new(
         "code_scaffolder",
@@ -70,7 +73,8 @@ public static class SpecialistRoles
             "analyze_models", "enrich_models", "configure_program", "scaffold_mvc_controller",
             "scaffold_api_controller", "scaffold_all_controllers", "update_layout", "generate_controller_tests"
         },
-        Temperature: 0.0);
+        Temperature: 0.0,
+        DefaultTier: ModelTier.Fast);
 
     public static readonly AgentRoleSpec BuildRepair = new(
         "build_repair",
@@ -88,7 +92,8 @@ public static class SpecialistRoles
             "run_dotnet_build", "read_file", "search_files", "patch_file", "write_file",
             "delete_file", "inspect_workspace", "search_memory", "save_memory"
         },
-        Temperature: 0.1);
+        Temperature: 0.1,
+        DefaultTier: ModelTier.Reasoning);
 
     public static readonly AgentRoleSpec TestAuditor = new(
         "test_auditor",
@@ -105,7 +110,8 @@ public static class SpecialistRoles
             "run_dotnet_test", "run_dotnet_build", "read_file", "search_files", "patch_file",
             "generate_controller_tests", "inspect_workspace", "search_memory", "save_memory"
         },
-        Temperature: 0.1);
+        Temperature: 0.1,
+        DefaultTier: ModelTier.Balanced);
 
     public static AgentRoleSpec? TryGetSpecialist(string name) => name.Trim().ToLowerInvariant() switch
     {

@@ -21,7 +21,8 @@ flowchart TD
     Web --> Pipe
     Web --> Mcp
 
-    Agent <--> Llm["ILlmClient (Gemini / OpenAI-Compatible)"]
+    Agent <--> Router["IModelRouter (Fast / Balanced / Reasoning)"]
+    Router <--> Llm["ILlmClient (Gemini / OpenAI-Compatible)"]
     Agent <--> Ctx["ContextManager (Token Budget + Compaction)"]
     Agent <--> Mem["JsonMemoryStore (3-Tier Memory & Checkpoints)"]
     Agent --> Spec["Specialist Sub-Agents"]
@@ -58,7 +59,8 @@ flowchart TD
 - **Progressive compaction**: When estimated tokens exceed `MaxContextTokens`, `ContextManager.CompactIfNeededAsync` keeps pinned messages and recent atomic assistant+tool-result groups (never producing orphaned `tool` messages), summarizing evicted turns via the LLM with an extractive fallback. Oversized tool outputs are truncated preserving head and tail.
 
 ### 3. Orchestration & Logic
-- **Supervisor + 4 scoped specialists** (`AgentModels.cs`, `MigrationAgent.cs`): `schema_analyst` (read-only), `code_scaffolder`, `build_repair`, and `test_auditor`, each with a strict `AllowedTools` allow-list, isolated message window, shared global token counter, delegation depth cap (`MaxDelegationDepth`), and nested `agent.delegate` trace span.
+- **Supervisor + 4 scoped specialists** (`AgentModels.cs`, `MigrationAgent.cs`): `schema_analyst` (read-only, `Balanced`), `code_scaffolder` (`Fast`), `build_repair` (`Reasoning`), and `test_auditor` (`Balanced`), each with a strict `AllowedTools` allow-list, isolated message window, shared global token counter, delegation depth cap (`MaxDelegationDepth`), and nested `agent.delegate` trace span.
+- **Dynamic complexity-based model routing** (`Llm/ModelRouter.cs`, `LlmClientFactory.TryCreateRouter`): Every LLM call is scored (`0`–`100`) by `ComplexityModelRouter` across task kind (`Planning`, `BuildRepair`, `Analysis`, `TestAudit`, `Scaffolding`, `Execution`, `Compaction`, `Reflection`), active-plan state, failure streaks, context window ratio, scoped entity count, tool count, and diagnostic keywords, routing to `Fast` (`gemini-2.5-flash-lite` / `gpt-4.1-nano`), `Balanced` (`gemini-2.5-flash` / `gpt-4o-mini`), or `Reasoning` (`gemini-2.5-pro` / `gpt-4o`). Supports automatic failure escalation, budget-aware downgrade at `>= 85%` token usage (except `BuildRepair`), automatic fallback to the balanced model on `HttpRequestException`, explicit `--model` pinning / `--no-model-routing`, and per-model cost/usage tracking.
 - **Hybrid tool dispatch**: Batches containing only `ReadOnly` tools run concurrently via `Task.WhenAll`; batches with any `Mutating`/`Destructive` tool run sequentially in order.
 - **Reliability guardrails**: `MaxTurns`, `MaxTokenBudget`, `MaxIdenticalFailures` stuck-loop detection (with a reflection nudge before halting), `CancellationToken` (`Ctrl+C`), per-command timeouts with process-tree kill, transient retries with exponential backoff (NuGet & HTTP `429`/`5xx`), and post-run best-effort reflection (`RunReflectionAsync`) to persist novel lessons.
 - **Keyless entity & partial-class awareness**: `ModelAnalyzer` brace-depth scans `OnModelCreating` (handling nested blocks such as `HasTrigger`), recognizes `[Key]`/`[PrimaryKey]`/`[Keyless]`, and skips `*.partial.cs` so views and keyless tables are warned and skipped instead of crashing `aspnet-codegenerator`. `ModelEnricher` emits `[Display]` labels into `Models/<Entity>.Display.partial.cs` (`[ModelMetadataType]`) so `--force` re-scaffolding preserves them.
@@ -72,5 +74,5 @@ flowchart TD
 ### 5. Infrastructure & CI/CD
 - **Clean 3-project solution**: `src/CodeGenNetta`, `tests/CodeGenNetta.Tests`, and `evals/CodeGenNetta.Evals` with `TreatWarningsAsErrors=true` on production and eval projects.
 - **Reproducible tooling**: `global.json` (`.NET 8+`, prereleases disabled), `.config/dotnet-tools.json` (`dotnet-ef` 8.0.11, `dotnet-aspnet-codegenerator` 8.0.7), `appsettings.json`, `.editorconfig`, `.gitignore`, and multi-stage `Dockerfile`.
-- **GitHub Actions** (`.github/workflows/ci.yml`): Cross-platform (`ubuntu-latest` + `windows-latest`) restore, build, xUnit tests with Cobertura coverage (`>= 70%` gate on Ubuntu), 12-case agent eval suite, live MCP stdio `initialize` handshake verification, artifact upload, and multi-stage Docker build (with pre-warmed NuGet cache) + live container smoke tests.
+- **GitHub Actions** (`.github/workflows/ci.yml`): Cross-platform (`ubuntu-latest` + `windows-latest`) restore, build, xUnit tests with Cobertura coverage (`>= 70%` gate on Ubuntu), 13-case agent eval suite, live MCP stdio `initialize` handshake verification, artifact upload, and multi-stage Docker build (with pre-warmed NuGet cache) + live container smoke tests.
 - **Full specification**: See [docs/CodeGenNetta-Agentic-Specification.md](docs/CodeGenNetta-Agentic-Specification.md) and [docs/CodeGenNetta-Agentic-Specification.pdf](docs/CodeGenNetta-Agentic-Specification.pdf).

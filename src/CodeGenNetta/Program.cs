@@ -112,7 +112,7 @@ public static class Program
         {
             return parsed.Command switch
             {
-                CliCommandKind.Doctor => await RunDoctorAsync(provider, stdout, getEnv, ct),
+                CliCommandKind.Doctor => await RunDoctorAsync(provider, options, stdout, getEnv, ct),
                 CliCommandKind.History => await RunHistoryAsync(provider, parsed.Limit, stdout, ct),
                 CliCommandKind.Trace => await RunTraceAsync(provider, parsed.TargetRunId ?? "latest", stdout, stderr, ct),
                 CliCommandKind.Memory => await RunMemoryAsync(provider, parsed, stdout, ct),
@@ -155,7 +155,7 @@ public static class Program
         return options;
     }
 
-    private static async Task<int> RunDoctorAsync(ServiceProvider provider, TextWriter stdout, Func<string, string?>? getEnv, CancellationToken ct)
+    private static async Task<int> RunDoctorAsync(ServiceProvider provider, AgentOptions options, TextWriter stdout, Func<string, string?>? getEnv, CancellationToken ct)
     {
         Func<string, string?> env = getEnv ?? Environment.GetEnvironmentVariable;
         MigrationPipeline pipeline = provider.GetRequiredService<MigrationPipeline>();
@@ -174,6 +174,12 @@ public static class Program
         await stdout.WriteLineAsync($"[{(hasGemini ? "OK  " : "INFO")}] GEMINI_API_KEY: {(hasGemini ? "configured" : "not set")}");
         await stdout.WriteLineAsync($"[{(hasOpenAi ? "OK  " : "INFO")}] OPENAI_API_KEY: {(hasOpenAi ? "configured" : "not set")}");
         await stdout.WriteLineAsync($"[{(hasOtlp ? "OK  " : "INFO")}] OTEL_EXPORTER_OTLP_ENDPOINT: {(hasOtlp ? "configured" : "not set (using local JSONL traces)")}");
+        string tiers = hasGemini
+            ? $"fast={options.GeminiFastModel}, balanced={options.GeminiModel}, reasoning={options.GeminiReasoningModel}"
+            : hasOpenAi
+                ? $"fast={options.OpenAiFastModel}, balanced={options.OpenAiModel}, reasoning={options.OpenAiReasoningModel}"
+                : "none (deterministic only)";
+        await stdout.WriteLineAsync($"[INFO] Model routing: {(options.EnableModelRouting ? "enabled" : "disabled")} ({tiers})");
 
         return report.AllReady ? 0 : 1;
     }
@@ -310,8 +316,16 @@ public static class Program
         Func<string, string?>? getEnv,
         CancellationToken ct)
     {
-        (ILlmClient? llm, string? error) = LlmClientFactory.TryCreate(options, parsed.Provider, parsed.Model, parsed.BaseUrl, getEnv);
-        if (llm is null)
+        (IModelRouter? router, string? error) = LlmClientFactory.TryCreateRouter(
+            options,
+            parsed.Provider,
+            parsed.Model,
+            parsed.FastModel,
+            parsed.ReasoningModel,
+            parsed.DisableModelRouting,
+            parsed.BaseUrl,
+            getEnv);
+        if (router is null)
         {
             if (parsed.FallbackToDeterministic)
             {
@@ -329,7 +343,7 @@ public static class Program
 
         using var exporter = new JsonlTraceExporter(tracePath, runId);
         var agent = new MigrationAgent(
-            llm,
+            router,
             provider.GetRequiredService<ToolRegistry>(),
             provider.GetRequiredService<MigrationPipeline>(),
             provider.GetRequiredService<IFileSystem>(),
@@ -372,7 +386,12 @@ public static class Program
         await stdout.WriteLineAsync($"Duration:  {report.DurationMs:F0} ms");
         if (report.Mode == "agent")
         {
-            await stdout.WriteLineAsync($"Model:     {report.Provider}/{report.Model}");
+            await stdout.WriteLineAsync($"Model:     {report.Provider}/{report.Model} (routing={(report.ModelRoutingEnabled ? "on" : "off")})");
+            if (report.ModelUsage.Count > 0)
+            {
+                string breakdown = string.Join(", ", report.ModelUsage.Values.Select(u => $"{u.Tier}:{u.Model}={u.Calls}x/{u.InputTokens + u.OutputTokens}tok"));
+                await stdout.WriteLineAsync($"Routing:   {breakdown} (escalations={report.ModelEscalations}, downgrades={report.ModelDowngrades}, fallbacks={report.ModelFallbacks})");
+            }
             await stdout.WriteLineAsync($"Turns:     {report.Turns} (delegations={report.Delegations}, compactions={report.Compactions})");
             await stdout.WriteLineAsync($"Tools:     {report.ToolCalls} (failures={report.ToolFailures}, guardrailBlocks={report.GuardrailBlocks})");
             await stdout.WriteLineAsync($"Tokens:    in={report.InputTokens}, out={report.OutputTokens}, total={report.TotalTokens} (~${report.EstimatedCostUsd:F4})");
