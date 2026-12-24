@@ -27,6 +27,17 @@ public sealed class CliAndProgramTests : IDisposable
     }
 
     [Fact]
+    public void CliParser_SupportsServeCommandAndPort()
+    {
+        CliParseResult r = CliParser.Parse(["serve", "--port", "9090", "--verbose"]);
+        r.Command.Should().Be(CliCommandKind.Serve);
+        r.Port.Should().Be(9090);
+        r.Verbose.Should().BeTrue();
+
+        CliParser.Parse(["serve", "--port", "99999"]).Command.Should().Be(CliCommandKind.Error);
+    }
+
+    [Fact]
     public void CliParser_RejectsUnknownOptionsAndInvalidCompatLevel()
     {
         CliParser.Parse(["--nope"]).Command.Should().Be(CliCommandKind.Error);

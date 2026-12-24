@@ -146,6 +146,22 @@ jobs:
             MCP_OUT=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' | docker run --rm -i codegennetta:ci mcp)
             echo "$MCP_OUT"
             grep -q '"protocolVersion":"2024-11-05"' <<< "$MCP_OUT"
+
+            echo ""
+            echo "=== web dashboard (serve /healthz + /api/tools + /mcp) ==="
+            docker rm -f cgn-web-smoke >/dev/null 2>&1 || true
+            docker run -d --name cgn-web-smoke -p 18080:8080 codegennetta:ci >/dev/null
+            trap 'docker rm -f cgn-web-smoke >/dev/null 2>&1 || true' EXIT
+            for i in $(seq 1 20); do
+              if curl -sf http://127.0.0.1:18080/healthz >/dev/null; then break; fi
+              sleep 0.5
+            done
+            curl -sf http://127.0.0.1:18080/healthz && echo ""
+            curl -sf http://127.0.0.1:18080/api/tools | grep -q '"count":25'
+            curl -sf -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' http://127.0.0.1:18080/mcp | grep -q '"protocolVersion":"2024-11-05"'
+            docker rm -f cgn-web-smoke >/dev/null 2>&1 || true
+            trap - EXIT
+            echo "Web server /healthz, /api/tools, and POST /mcp OK"
           } 2>&1 | tee docker-smoke.log
           RC=${PIPESTATUS[0]}
           set -e

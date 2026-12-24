@@ -8,6 +8,7 @@ using CodeGenNetta.Memory;
 using CodeGenNetta.Observability;
 using CodeGenNetta.Security;
 using CodeGenNetta.Tools;
+using CodeGenNetta.Web;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -116,6 +117,7 @@ public static class Program
                 CliCommandKind.Trace => await RunTraceAsync(provider, parsed.TargetRunId ?? "latest", stdout, stderr, ct),
                 CliCommandKind.Memory => await RunMemoryAsync(provider, parsed, stdout, ct),
                 CliCommandKind.Mcp => await RunMcpAsync(provider, parsed, stdin, stdout, ct),
+                CliCommandKind.Serve => await WebServer.RunAsync(provider, options, parsed, getEnv, ct),
                 CliCommandKind.Migrate => await RunMigrateAsync(provider, options, parsed, stdout, stderr, ct),
                 CliCommandKind.Agent => await RunAgentAsync(provider, options, parsed, stdin, stdout, stderr, getEnv, ct),
                 _ => 2

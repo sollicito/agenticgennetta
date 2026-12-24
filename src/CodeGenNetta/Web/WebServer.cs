@@ -1,0 +1,503 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using CodeGenNetta.Agent;
+using CodeGenNetta.Configuration;
+using CodeGenNetta.Generation;
+using CodeGenNetta.Infrastructure;
+using CodeGenNetta.Llm;
+using CodeGenNetta.Mcp;
+using CodeGenNetta.Memory;
+using CodeGenNetta.Observability;
+using CodeGenNetta.Security;
+using CodeGenNetta.Tools;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+
+namespace CodeGenNetta.Web;
+
+public sealed record StartRunRequest(
+    string? Mode,
+    string? ConnectionString,
+    string? SolutionName,
+    int? CompatibilityLevel,
+    string? Goal,
+    bool? DryRun,
+    bool? SkipApi,
+    bool? SkipTests,
+    bool? WriteDevConnectionString,
+    bool? FallbackToDeterministic,
+    List<string>? Tables,
+    int? MaxTurns,
+    string? Provider,
+    string? Model);
+
+public sealed record AddMemoryRequest(
+    string? Category,
+    string? Content,
+    string? Scope,
+    List<string>? Tags);
+
+public static class WebServer
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
+    };
+
+    public static async Task<int> RunAsync(
+        IServiceProvider rootServices,
+        AgentOptions options,
+        CliParseResult parsed,
+        Func<string, string?>? getEnv = null,
+        CancellationToken ct = default)
+    {
+        Func<string, string?> env = getEnv ?? Environment.GetEnvironmentVariable;
+        int port = ResolvePort(parsed.Port, env);
+        string? apiToken = env("CODEGENNETTA_API_TOKEN");
+        bool mcpAllowMutations = string.Equals(env("CODEGENNETTA_MCP_ALLOW_MUTATIONS"), "true", StringComparison.OrdinalIgnoreCase);
+
+        IMemoryStore memory = rootServices.GetRequiredService<IMemoryStore>();
+        MigrationPipeline pipeline = rootServices.GetRequiredService<MigrationPipeline>();
+        ToolRegistry tools = rootServices.GetRequiredService<ToolRegistry>();
+        IFileSystem fs = rootServices.GetRequiredService<IFileSystem>();
+        ContextManager contextManager = rootServices.GetRequiredService<ContextManager>();
+        ILogger<MigrationAgent> agentLogger = rootServices.GetRequiredService<ILogger<MigrationAgent>>();
+
+        await memory.SeedDefaultsIfEmptyAsync(ct);
+
+        string runsRoot = Path.GetFullPath(Path.Combine(memory.StateDirectory, "runs"));
+        fs.CreateDirectory(runsRoot);
+        var runsGuard = new PathGuard(runsRoot);
+        using var concurrencyGate = new SemaphoreSlim(3, 3);
+
+        WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            ContentRootPath = AppContext.BaseDirectory
+        });
+        builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+        builder.Logging.ClearProviders();
+        builder.Logging.SetMinimumLevel(parsed.Verbose ? LogLevel.Debug : LogLevel.Information);
+        builder.Logging.AddSimpleConsole(o =>
+        {
+            o.SingleLine = true;
+            o.TimestampFormat = "HH:mm:ss ";
+        });
+        builder.Services.ConfigureHttpJsonOptions(o =>
+        {
+            o.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+            o.SerializerOptions.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.CamelCase));
+        });
+
+        await using WebApplication app = builder.Build();
+
+        // Security headers
+        app.Use(async (ctx, next) =>
+        {
+            ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            ctx.Response.Headers["X-Frame-Options"] = "DENY";
+            ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+            ctx.Response.Headers["Content-Security-Policy"] =
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;";
+
+            if (!string.IsNullOrWhiteSpace(apiToken) &&
+                (ctx.Request.Path.StartsWithSegments("/api") || ctx.Request.Path.StartsWithSegments("/mcp")))
+            {
+                if (!IsAuthorized(ctx.Request, apiToken))
+                {
+                    ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    await ctx.Response.WriteAsJsonAsync(new { error = "Unauthorized. Provide Authorization: Bearer <token> or X-Api-Key." });
+                    return;
+                }
+            }
+
+            await next();
+        });
+
+        app.MapGet("/healthz", () => Results.Ok(new
+        {
+            status = "ok",
+            service = Telemetry.ServiceName,
+            version = Telemetry.ServiceVersion,
+            utc = DateTimeOffset.UtcNow
+        }));
+
+        app.MapGet("/", () => Results.Content(DashboardHtml.Content, "text/html; charset=utf-8"));
+
+        app.MapGet("/api/status", async (CancellationToken token) =>
+        {
+            bool hasGemini = !string.IsNullOrWhiteSpace(env("GEMINI_API_KEY"));
+            bool hasOpenAi = !string.IsNullOrWhiteSpace(env("OPENAI_API_KEY"));
+            bool hasOtlp = !string.IsNullOrWhiteSpace(env("OTEL_EXPORTER_OTLP_ENDPOINT"));
+            string activeProvider = hasGemini ? "gemini" : hasOpenAi ? "openai" : "none (deterministic only)";
+            string activeModel = hasGemini ? options.GeminiModel : hasOpenAi ? options.OpenAiModel : "n/a";
+
+            IReadOnlyList<RunReport> runs = await memory.ListReportsAsync(100, token);
+            IReadOnlyList<MemoryEntry> memories = await memory.ListMemoriesAsync(ct: token);
+
+            return Results.Ok(new
+            {
+                service = Telemetry.ServiceName,
+                version = Telemetry.ServiceVersion,
+                provider = activeProvider,
+                model = activeModel,
+                geminiConfigured = hasGemini,
+                openAiConfigured = hasOpenAi,
+                otlpConfigured = hasOtlp,
+                apiTokenRequired = !string.IsNullOrWhiteSpace(apiToken),
+                mcpMutationsAllowed = mcpAllowMutations,
+                toolCount = tools.AllTools.Count,
+                runCount = runs.Count,
+                memoryCount = memories.Count,
+                specialists = new[]
+                {
+                    new { SpecialistRoles.SchemaAnalyst.Name, SpecialistRoles.SchemaAnalyst.Description, toolCount = SpecialistRoles.SchemaAnalyst.AllowedTools!.Count },
+                    new { SpecialistRoles.CodeScaffolder.Name, SpecialistRoles.CodeScaffolder.Description, toolCount = SpecialistRoles.CodeScaffolder.AllowedTools!.Count },
+                    new { SpecialistRoles.BuildRepair.Name, SpecialistRoles.BuildRepair.Description, toolCount = SpecialistRoles.BuildRepair.AllowedTools!.Count },
+                    new { SpecialistRoles.TestAuditor.Name, SpecialistRoles.TestAuditor.Description, toolCount = SpecialistRoles.TestAuditor.AllowedTools!.Count }
+                }
+            });
+        });
+
+        app.MapGet("/api/doctor", async (CancellationToken token) =>
+            Results.Ok(await pipeline.CheckPrerequisitesAsync(runsRoot, token)));
+
+        app.MapGet("/api/tools", () => Results.Ok(new
+        {
+            count = tools.AllTools.Count,
+            tools = tools.AllTools.Select(t => new
+            {
+                t.Name,
+                t.Description,
+                riskLevel = t.RiskLevel.ToString(),
+                t.IsIdempotent,
+                inputSchema = t.InputSchema
+            })
+        }));
+
+        app.MapGet("/api/memory", async (string? q, string? category, int? limit, CancellationToken token) =>
+        {
+            int take = Math.Clamp(limit ?? 50, 1, 200);
+            if (!string.IsNullOrWhiteSpace(q))
+            {
+                IReadOnlyList<MemorySearchResult> matches = await memory.SearchMemoriesAsync(q, category: category, topK: take, ct: token);
+                return Results.Ok(new
+                {
+                    mode = "search",
+                    items = matches.Select(m => new { m.Score, entry = m.Entry })
+                });
+            }
+
+            IReadOnlyList<MemoryEntry> all = await memory.ListMemoriesAsync(category, token);
+            return Results.Ok(new
+            {
+                mode = "list",
+                items = all.Take(take).Select(e => new { score = (double?)null, entry = e })
+            });
+        });
+
+        app.MapPost("/api/memory/seed", async (CancellationToken token) =>
+        {
+            int added = await memory.SeedDefaultsIfEmptyAsync(token);
+            return Results.Ok(new { seeded = added });
+        });
+
+        app.MapPost("/api/memory", async (AddMemoryRequest body, CancellationToken token) =>
+        {
+            if (string.IsNullOrWhiteSpace(body.Content) || body.Content.Trim().Length < 5)
+            {
+                return Results.BadRequest(new { error = "Memory content must be at least 5 characters." });
+            }
+
+            MemoryEntry saved = await memory.SaveMemoryAsync(
+                body.Category ?? "lesson",
+                body.Content,
+                body.Scope ?? "global",
+                body.Tags,
+                0.9,
+                token);
+            return Results.Ok(saved);
+        });
+
+        app.MapGet("/api/runs", async (int? limit, CancellationToken token) =>
+        {
+            int take = Math.Clamp(limit ?? 30, 1, 200);
+            IReadOnlyList<RunReport> reports = await memory.ListReportsAsync(take, token);
+            return Results.Ok(reports.Select(r => new
+            {
+                report = r,
+                downloadable = CanDownloadRun(runsGuard, fs, r.RunId)
+            }));
+        });
+
+        app.MapGet("/api/runs/{runId}", async (string runId, CancellationToken token) =>
+        {
+            RunReport? report = await memory.LoadReportAsync(runId, token);
+            if (report is null) return Results.NotFound(new { error = $"Run '{runId}' not found." });
+            return Results.Ok(new { report, downloadable = CanDownloadRun(runsGuard, fs, report.RunId) });
+        });
+
+        app.MapGet("/api/runs/{runId}/trace", async (string runId, CancellationToken token) =>
+        {
+            string resolvedId = runId;
+            if (string.Equals(runId, "latest", StringComparison.OrdinalIgnoreCase))
+            {
+                RunReport? latest = await memory.LoadReportAsync("latest", token);
+                if (latest is null) return Results.NotFound(new { error = "No runs recorded yet." });
+                resolvedId = latest.RunId;
+            }
+
+            List<SpanRecord> spans = await JsonlTraceExporter.ReadTraceAsync(memory.GetTracePath(resolvedId), token);
+            return Results.Ok(new
+            {
+                runId = resolvedId,
+                spanCount = spans.Count,
+                tree = JsonlTraceExporter.FormatTraceTree(spans),
+                spans
+            });
+        });
+
+        app.MapPost("/api/runs", async (HttpRequest httpReq, CancellationToken token) =>
+        {
+            StartRunRequest? payload;
+            try
+            {
+                payload = await JsonSerializer.DeserializeAsync<StartRunRequest>(httpReq.Body, JsonOptions, token);
+            }
+            catch (JsonException ex)
+            {
+                return Results.BadRequest(new { error = $"Invalid JSON payload: {ex.Message}" });
+            }
+
+            if (payload is null)
+            {
+                return Results.BadRequest(new { error = "Request body is required." });
+            }
+
+            string mode = (payload.Mode ?? "migrate").Trim().ToLowerInvariant();
+            if (mode is not ("agent" or "migrate"))
+            {
+                return Results.BadRequest(new { error = "Mode must be 'agent' or 'migrate'." });
+            }
+
+            string conn = string.IsNullOrWhiteSpace(payload.ConnectionString)
+                ? env("CODEGENNETTA_CONNECTION_STRING") ?? string.Empty
+                : payload.ConnectionString;
+            bool dryRun = payload.DryRun ?? true;
+            if (string.IsNullOrWhiteSpace(conn) && dryRun)
+            {
+                conn = "Server=localhost;Database=Northwind2014;Trusted_Connection=True;TrustServerCertificate=True;";
+            }
+
+            string solutionName = string.IsNullOrWhiteSpace(payload.SolutionName) ? "SampleApp" : payload.SolutionName.Trim();
+            string runId = $"{(mode == "agent" ? "run" : "mig")}-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}"[..28];
+            string runOutputDir = runsGuard.ResolveSafePath(runId);
+
+            MigrationRequest request;
+            try
+            {
+                request = MigrationRequest.CreateValidated(
+                    conn,
+                    solutionName,
+                    runOutputDir,
+                    payload.CompatibilityLevel ?? options.DefaultCompatibilityLevel,
+                    payload.Tables,
+                    payload.SkipApi ?? false,
+                    payload.SkipTests ?? false,
+                    payload.WriteDevConnectionString ?? false,
+                    dryRun,
+                    force: true);
+            }
+            catch (Exception ex) when (ex is ArgumentException)
+            {
+                return Results.BadRequest(new { error = SecretRedactor.Redact(ex.Message) });
+            }
+
+            if (!await concurrencyGate.WaitAsync(TimeSpan.FromSeconds(5), token))
+            {
+                return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+            }
+
+            try
+            {
+                string tracePath = memory.GetTracePath(runId);
+                using var exporter = new JsonlTraceExporter(tracePath, runId);
+
+                if (mode == "agent")
+                {
+                    var effectiveOptions = new AgentOptions
+                    {
+                        Provider = options.Provider,
+                        GeminiModel = options.GeminiModel,
+                        OpenAiModel = options.OpenAiModel,
+                        OpenAiBaseUrl = options.OpenAiBaseUrl,
+                        MaxTurns = Math.Clamp(payload.MaxTurns ?? options.MaxTurns, 1, 100),
+                        MaxSpecialistTurns = options.MaxSpecialistTurns,
+                        MaxTokenBudget = options.MaxTokenBudget,
+                        MaxContextTokens = options.MaxContextTokens,
+                        MaxToolOutputChars = options.MaxToolOutputChars,
+                        MaxIdenticalFailures = options.MaxIdenticalFailures,
+                        MaxDelegationDepth = options.MaxDelegationDepth,
+                        CommandTimeoutSeconds = options.CommandTimeoutSeconds,
+                        LlmTimeoutSeconds = options.LlmTimeoutSeconds,
+                        MaxRetries = options.MaxRetries,
+                        StateDirectory = options.StateDirectory,
+                        EnableReflection = options.EnableReflection
+                    };
+
+                    (ILlmClient? llm, string? error) = LlmClientFactory.TryCreate(effectiveOptions, payload.Provider, payload.Model, getEnv: env);
+                    if (llm is not null)
+                    {
+                        var agent = new MigrationAgent(llm, tools, pipeline, fs, memory, contextManager, effectiveOptions, agentLogger);
+                        AgentRunResult agentRes = await agent.RunAsync(request, payload.Goal, new AutoApproveGate(), runId, tracePath, token);
+                        return Results.Ok(new
+                        {
+                            report = agentRes.Report,
+                            finalMessage = agentRes.FinalMessage,
+                            plan = agentRes.Plan,
+                            downloadUrl = CanDownloadRun(runsGuard, fs, runId) ? $"/api/runs/{runId}/download" : null
+                        });
+                    }
+
+                    if (!(payload.FallbackToDeterministic ?? false))
+                    {
+                        return Results.BadRequest(new
+                        {
+                            error = error ?? "No LLM API key configured.",
+                            hint = "Configure GEMINI_API_KEY or OPENAI_API_KEY on the Cloud Run service, or enable 'Fallback to deterministic'."
+                        });
+                    }
+                }
+
+                RunReport report = await pipeline.ExecuteAsync(request, runId, tracePath, token);
+                return Results.Ok(new
+                {
+                    report,
+                    finalMessage = report.Summary,
+                    plan = (MigrationPlan?)null,
+                    downloadUrl = CanDownloadRun(runsGuard, fs, runId) ? $"/api/runs/{runId}/download" : null
+                });
+            }
+            finally
+            {
+                concurrencyGate.Release();
+            }
+        });
+
+        app.MapGet("/api/runs/{runId}/download", (string runId) =>
+        {
+            string runDir;
+            try
+            {
+                runDir = runsGuard.ResolveSafePath(runId);
+            }
+            catch (Exception ex) when (ex is ArgumentException or UnauthorizedAccessException)
+            {
+                return Results.BadRequest(new { error = "Invalid runId." });
+            }
+
+            if (!fs.DirectoryExists(runDir) || fs.IsDirectoryEmpty(runDir))
+            {
+                return Results.NotFound(new { error = "No downloadable files exist for this run (dry-run or expired)." });
+            }
+
+            var ms = new MemoryStream();
+            using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                foreach (string file in fs.GetFiles(runDir, "*", SearchOption.AllDirectories))
+                {
+                    string rel = Path.GetRelativePath(runDir, file).Replace('\\', '/');
+                    if (rel.Contains("/bin/", StringComparison.OrdinalIgnoreCase) ||
+                        rel.Contains("/obj/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    archive.CreateEntryFromFile(file, rel, CompressionLevel.Optimal);
+                }
+            }
+            ms.Position = 0;
+            return Results.File(ms, "application/zip", $"{runId}.zip");
+        });
+
+        app.MapPost("/mcp", async (HttpRequest httpReq, CancellationToken token) =>
+        {
+            using var reader = new StreamReader(httpReq.Body, Encoding.UTF8);
+            string body = await reader.ReadToEndAsync(token);
+
+            string mcpWork = runsGuard.ResolveSafePath("mcp-sandbox");
+            fs.CreateDirectory(mcpWork);
+            string conn = env("CODEGENNETTA_CONNECTION_STRING") ?? MigrationPipeline.ConnectionPlaceholder;
+            MigrationRequest req = MigrationRequest.CreateValidated(conn, "GeneratedApp", mcpWork, dryRun: !mcpAllowMutations, force: true);
+
+            var ctx = new ToolExecutionContext
+            {
+                RunId = $"mcp-http-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}",
+                Request = req,
+                PathGuard = new PathGuard(mcpWork),
+                FileSystem = fs,
+                Pipeline = pipeline,
+                MemoryStore = memory
+            };
+
+            IApprovalGate gate = mcpAllowMutations ? new AutoApproveGate() : new PolicyApprovalGate(new DenyMutatingGate());
+            var server = new McpServer(tools, ctx, gate, memory);
+            string? response = await server.HandleMessageAsync(body, token);
+            return response is null
+                ? Results.NoContent()
+                : Results.Content(response, "application/json; charset=utf-8");
+        });
+
+        await Microsoft.Extensions.Hosting.HostingAbstractionsHostExtensions.RunAsync(app, ct);
+        return 0;
+    }
+
+    private static int ResolvePort(int? portArg, Func<string, string?> env)
+    {
+        if (portArg is int p) return p;
+        string? raw = env("PORT");
+        if (int.TryParse(raw, out int envPort) && envPort is >= 1 and <= 65535) return envPort;
+        return 8080;
+    }
+
+    private static bool CanDownloadRun(PathGuard runsGuard, IFileSystem fs, string runId)
+    {
+        try
+        {
+            string dir = runsGuard.ResolveSafePath(runId);
+            return fs.DirectoryExists(dir) && !fs.IsDirectoryEmpty(dir);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsAuthorized(HttpRequest req, string expectedToken)
+    {
+        string? supplied = null;
+        if (req.Headers.TryGetValue("Authorization", out var authValues))
+        {
+            string header = authValues.ToString();
+            if (header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                supplied = header["Bearer ".Length..].Trim();
+            }
+        }
+        else if (req.Headers.TryGetValue("X-Api-Key", out var keyValues))
+        {
+            supplied = keyValues.ToString().Trim();
+        }
+
+        if (string.IsNullOrEmpty(supplied)) return false;
+        byte[] a = Encoding.UTF8.GetBytes(supplied);
+        byte[] b = Encoding.UTF8.GetBytes(expectedToken);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+}

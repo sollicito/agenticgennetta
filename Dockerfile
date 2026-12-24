@@ -19,6 +19,8 @@ WORKDIR /workspace
 
 ENV DOTNET_NOLOGO=true \
     DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    PORT=8080 \
+    CODEGENNETTA_CodeGenNetta__StateDirectory=/tmp/.codegennetta \
     PATH="${PATH}:/root/.dotnet/tools"
 
 RUN dotnet tool install --global dotnet-ef --version 8.0.11 \
@@ -26,5 +28,7 @@ RUN dotnet tool install --global dotnet-ef --version 8.0.11 \
 
 COPY --from=build /app/publish /app
 
+EXPOSE 8080
+
 ENTRYPOINT ["dotnet", "/app/CodeGenNetta.dll"]
-CMD ["--help"]
+CMD ["serve"]

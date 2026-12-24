@@ -11,6 +11,7 @@ public enum CliCommandKind
     History,
     Trace,
     Memory,
+    Serve,
     Error
 }
 
@@ -38,6 +39,7 @@ public sealed record CliParseResult
     public int? MaxContextTokens { get; set; }
     public int? Parallel { get; set; }
     public int Limit { get; set; } = 10;
+    public int? Port { get; set; }
     public bool DryRun { get; set; }
     public bool Force { get; set; }
     public bool AutoApprove { get; set; }
@@ -53,7 +55,7 @@ public static class CliParser
 {
     private static readonly HashSet<string> KnownCommands = new(StringComparer.OrdinalIgnoreCase)
     {
-        "agent", "migrate", "mcp", "doctor", "history", "trace", "memory", "help", "version"
+        "agent", "migrate", "mcp", "serve", "doctor", "history", "trace", "memory", "help", "version"
     };
 
     public static CliParseResult Parse(string[] args)
@@ -88,6 +90,7 @@ public static class CliParser
                 "history" => CliCommandKind.History,
                 "trace" => CliCommandKind.Trace,
                 "memory" => CliCommandKind.Memory,
+                "serve" => CliCommandKind.Serve,
                 _ => CliCommandKind.Help
             };
         }
@@ -221,6 +224,11 @@ public static class CliParser
                         return Fail($"Invalid value for {key}; expected integer between 1 and 500.");
                     result.Limit = lim;
                     break;
+                case "-p" or "--port":
+                    if (!TryReadValue(out string portRaw) || !int.TryParse(portRaw, out int port) || port < 1 || port > 65535)
+                        return Fail($"Invalid value for {key}; expected integer between 1 and 65535.");
+                    result.Port = port;
+                    break;
                 case "--dry-run":
                     result.DryRun = true;
                     break;
@@ -289,6 +297,7 @@ public static class CliParser
                 break;
 
             case CliCommandKind.Mcp:
+            case CliCommandKind.Serve:
             case CliCommandKind.Doctor:
             case CliCommandKind.History:
                 if (positionals.Count > 0)
@@ -316,6 +325,7 @@ public static class CliParser
                                       (plan, introspect, scaffold, verify, repair, reflect).
           migrate <connectionString>  Run the deterministic, resumable 10-step pipeline.
           mcp                         Start the MCP JSON-RPC 2.0 server over stdio.
+          serve [--port 8080]         Start the HTTP web dashboard, REST API, and MCP endpoint.
           doctor                      Check .NET SDK, EF tools, and provider env vars.
           history                     List recent migration runs and metrics.
           trace [runId|latest]        Display the OpenTelemetry span tree for a run.
