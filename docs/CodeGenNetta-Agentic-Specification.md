@@ -25,7 +25,7 @@ Originally a single-purpose 526-line deterministic CLI utility, CodeGenNetta has
 2. **Context & Memory** — 3-tier memory (pinned working memory, resumable episodic checkpoints/JSONL logs, and IDF-ranked semantic long-term memory) plus atomic-turn-preserving progressive compaction.
 3. **Orchestration & Logic** — A supervisor agent coordinating 4 least-privilege specialist sub-agents, **dynamic 3-tier complexity-based model routing** (`Fast` / `Balanced` / `Reasoning` with failure escalation, budget-aware downgrade, and automatic HTTP-error fallback), hybrid parallel/sequential tool dispatch, explicit persisted planning, loop/token-budget guardrails, post-run reflection, and a resumable zero-LLM deterministic fallback pipeline.
 4. **Observability & Tracing** — OpenTelemetry `ActivitySource` spans with GenAI & routing semantic attributes, 12 `Meter` counters/histograms, optional OTLP export, zero-infrastructure redacted JSONL local traces, structured run reports with per-model USD cost estimation, and real-time Server-Sent Events (SSE) progress streaming.
-5. **Infrastructure & CI/CD** — Clean 3-project solution (`src`, `tests`, `evals`), pinned .NET SDK and tools, multi-stage `Dockerfile` with pre-warmed NuGet cache, Google Cloud Run `gen2` deployment secured behind Identity-Aware Proxy (IAP), and cross-platform GitHub Actions CI (`ubuntu-latest`, `windows-latest`, and Docker smoke checks).
+5. **Infrastructure & CI/CD** — Clean 3-project solution (`src`, `tests`, `evals`), pinned .NET SDK and tools, multi-stage `Dockerfile` with pre-warmed NuGet cache, declarative **Terraform IaC** (`infra/terraform/`) for Cloud Run v2 `gen2` + IAP + Artifact Registry + Secret Manager + least-privilege IAM, and cross-platform GitHub Actions CI (`ubuntu-latest`, `windows-latest`, Terraform validation, and Docker smoke checks).
 
 ---
 
@@ -89,6 +89,7 @@ CodeGenNetta/
 ├── docs/
 │   ├── CodeGenNetta-Agentic-Specification.md
 │   └── CodeGenNetta-Agentic-Specification.pdf
+├── infra/terraform/                       # Terraform IaC (versions.tf, variables.tf, main.tf, outputs.tf, terraform.tfvars.example, README.md)
 ├── src/CodeGenNetta/
 │   ├── Agent/                             # AgentModels.cs, MigrationAgent.cs
 │   ├── Configuration/                     # AgentOptions.cs, CliParser.cs
@@ -329,6 +330,7 @@ Default `AgentOptions` (`appsettings.json`): `Provider=auto`, `GeminiModel=gemin
 ### Container & Google Cloud Run Deployment
 
 - **Multi-Stage `Dockerfile`:** Builds and publishes `CodeGenNetta` (`Release`) using `mcr.microsoft.com/dotnet/sdk:8.0`, then uses `dotnet/sdk:8.0` at runtime (required to invoke `dotnet new/ef/build/test/aspnet-codegenerator`). Installs `dotnet-ef` `8.0.11` and `dotnet-aspnet-codegenerator` `8.0.7`, copies `docs/` specification files into `/app/docs/`, sets `MSBUILDDISABLENODEREUSE=1`, `DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1`, and `DOTNET_gcServer=0` to cap memory growth, and **pre-warms all 9 pinned NuGet packages and templates into the read-only image layer** so they consume zero runtime RAM on Cloud Run.
+- **Terraform IaC (`infra/terraform/`):** Declarative Terraform (`>= 1.6.0`, `hashicorp/google >= 6.45, < 8.0`) with commented GCS remote-state backend, typed/validated variables, and zero hardcoded secrets (`*.tfvars` and `*.tfstate*` git-ignored; `infra/` excluded from `.dockerignore`). Provisions required GCP APIs, an Artifact Registry Docker repository with cleanup policies (retains 10 newest versions, deletes untagged images older than 7 days), a dedicated `<service>-runner` service account (logging/monitoring/trace roles + secret-scoped `roles/secretmanager.secretAccessor`), Secret Manager secret shells (values added out-of-band), the Cloud Run v2 `gen2` service (`8 GiB` / `4 vCPU` / `1800s` / `/healthz` startup & liveness probes / 3-tier routing env vars / Secret Manager env refs), and private IAM + native IAP (`iap_enabled`, `google_iap_web_cloud_run_service_iam_member`, no `allUsers`).
 - **Cloud Run Production Profile (`mishproject1968`, `us-central1`):** `gen2` execution environment, `8 GiB` memory, `4 vCPU`, `1800s` request timeout, `minScale=0`, `maxScale=3`, `cpu-throttling=true` (request-based billing), `--no-allow-unauthenticated`, protected by native **Identity-Aware Proxy (IAP)** with service-scoped `allowedDomainsSettings` and `roles/iap.httpsResourceAccessor`.
 
 ### GitHub Actions CI (`.github/workflows/ci.yml`)
@@ -336,7 +338,8 @@ Default `AgentOptions` (`appsettings.json`): `Provider=auto`, `GeminiModel=gemin
 Triggered on `push` / `pull_request` to `main`/`master` and `workflow_dispatch`, with `permissions: contents: read` and Node 24 actions (`actions/checkout@v6`, `actions/setup-dotnet@v5`, `actions/upload-artifact@v6`, `docker/setup-buildx-action@v4`, `docker/build-push-action@v7`):
 
 1. **`Build, Test & Agent Evals` (`ubuntu-latest` & `windows-latest`):** `dotnet restore` (with NuGet audit), `dotnet tool restore`, `dotnet build -c Release --no-restore`, `dotnet test` with Cobertura coverage, minimum line-coverage gate (`>= 70%` on Ubuntu), live MCP stdio `initialize` handshake verification, 13-case `CodeGenNetta.Evals` benchmark, and artifact upload.
-2. **`Docker Build & Smoke Run` (`ubuntu-latest`, depends on matrix):** Builds `codegennetta:ci` via Buildx with GHA caching, then runs live smoke tests for `version`, `doctor`, `aspnet-codegenerator -h` (`--no-build`), `memory seed/search`, `migrate --dry-run`, `history`, `trace latest`, `mcp initialize`, and the `serve` HTTP server (`/healthz`, `/api/tools`, `/api/spec/md`, `/api/spec/pdf`, `POST /api/runs/stream`, and `POST /mcp`).
+2. **`Terraform Format & Validate` (`ubuntu-latest`):** Runs `terraform fmt -check -recursive -diff`, `terraform init -backend=false -input=false`, and `terraform validate -no-color` under `infra/terraform/`.
+3. **`Docker Build & Smoke Run` (`ubuntu-latest`, depends on matrix):** Builds `codegennetta:ci` via Buildx with GHA caching, then runs live smoke tests for `version`, `doctor`, `aspnet-codegenerator -h` (`--no-build`), `memory seed/search`, `migrate --dry-run`, `history`, `trace latest`, `mcp initialize`, and the `serve` HTTP server (`/healthz`, `/api/tools`, `/api/spec/md`, `/api/spec/pdf`, `POST /api/runs/stream`, and `POST /mcp`).
 
 ---
 
@@ -371,7 +374,7 @@ Triggered on `push` / `pull_request` to `main`/`master` and `workflow_dispatch`,
 | **Context & Memory** | **Met** | 3-tier `JsonMemoryStore` (working/episodic/semantic), 6 seeded SQL 2014 rules, IDF/tag/scope/recency ranking, atomic checkpoints + `--resume`, atomic-turn-preserving compaction with LLM/extractive fallback, head/tail tool output truncation, `E10`–`E11` |
 | **Orchestration & Logic** | **Met** | Supervisor + 4 least-privilege specialists, **dynamic 3-tier complexity-based model routing** (`ComplexityModelRouter` with escalation, budget downgrade, and HTTP fallback), persisted `MigrationPlan`, hybrid parallel/sequential dispatch, stuck-loop/budget/depth/timeout guardrails, provider-agnostic Gemini + OpenAI clients with retry, post-run reflection, deterministic `migrate` fallback, `E01`–`E05` & `E13` |
 | **Observability & Tracing** | **Met** | OpenTelemetry `ActivitySource` + 12 `Meter` instruments + GenAI & `llm.routing.*` tags, optional OTLP export, zero-infra `JsonlTraceExporter`, ASCII trace tree viewer, structured `RunReport` with per-model USD cost & routing breakdown, `--json-logs`, SSE live streaming, `SecretRedactor`, `E12` |
-| **Infrastructure & CI/CD** | **Met** | Clean 3-project `.NET 8` solution (`TreatWarningsAsErrors`), pinned SDK/tools, multi-stage `Dockerfile` with pre-warmed NuGet cache, Cloud Run `gen2` + IAP deployment, cross-platform GitHub Actions CI with coverage floor, 13-case evals, MCP handshake, and live Docker smoke checks |
+| **Infrastructure & CI/CD** | **Met** | Clean 3-project `.NET 8` solution (`TreatWarningsAsErrors`), pinned SDK/tools, multi-stage `Dockerfile` with pre-warmed NuGet cache, **Terraform IaC** (`infra/terraform/` for Cloud Run v2, IAP, Artifact Registry, Secret Manager, least-privilege IAM), Cloud Run `gen2` + IAP deployment, cross-platform GitHub Actions CI with coverage floor, Terraform validation, 13-case evals, MCP handshake, and live Docker smoke checks |
 
 ### Known Limitations & Future Enhancements
 - **Ephemeral Cloud Run storage:** Runs, memories, and traces are stored in `/tmp/.codegennetta` unless mounted to persistent storage (e.g., Cloud Storage FUSE / Firestore / Cloud SQL).

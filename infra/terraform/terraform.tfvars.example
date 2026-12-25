@@ -1,0 +1,29 @@
+# Copy to terraform.tfvars (git-ignored) and fill in values for your environment.
+# Never put API keys or SQL passwords in this file; store them as Secret Manager versions instead.
+
+project_id      = "your-gcp-project-id"
+region          = "us-central1"
+service_name    = "codegennetta"
+container_image = "us-central1-docker.pkg.dev/your-gcp-project-id/codegennetta/codegennetta:v1.0.0"
+
+# Compute & scaling
+cpu                = "4"
+memory             = "8Gi"
+timeout            = "1800s"
+min_instance_count = 0
+max_instance_count = 3
+
+# Dynamic 3-tier model routing
+enable_model_routing   = true
+gemini_fast_model      = "gemini-2.5-flash-lite"
+gemini_model           = "gemini-2.5-flash"
+gemini_reasoning_model = "gemini-2.5-pro"
+
+# Secret Manager mounts (populate secret versions out-of-band before enabling)
+create_secret_shells                   = true
+mount_gemini_api_key_secret            = true
+mount_default_connection_string_secret = false
+
+# Private access behind native Identity-Aware Proxy (IAP)
+enable_iap  = true
+iap_members = ["user:you@example.com"]

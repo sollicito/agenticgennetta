@@ -58,6 +58,21 @@ appsettings.Local.json
 .env.*
 !.env.example
 
+# Terraform local state & variable files (keep examples)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+tfplan
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
 # OS / IDE / Agent metadata
 .DS_Store
 Thumbs.db
