@@ -64,7 +64,14 @@ public sealed class PolicyApprovalGate : IApprovalGate
 
     public async Task<ApprovalDecision> RequestApprovalAsync(ITool tool, string redactedArguments, CancellationToken ct = default)
     {
-        if (tool.RiskLevel == ToolRiskLevel.ReadOnly || _sessionApproved)
+        if (tool.RiskLevel == ToolRiskLevel.ReadOnly)
+        {
+            return ApprovalDecision.Approved;
+        }
+
+        // Session-wide approval applies only to Mutating tools; Destructive tools
+        // (such as deleting files or creating a pre-migration database) always require explicit approval.
+        if (tool.RiskLevel == ToolRiskLevel.Mutating && _sessionApproved)
         {
             return ApprovalDecision.Approved;
         }
@@ -72,7 +79,10 @@ public sealed class PolicyApprovalGate : IApprovalGate
         ApprovalDecision decision = await _inner.RequestApprovalAsync(tool, redactedArguments, ct);
         if (decision == ApprovalDecision.ApprovedForSession)
         {
-            _sessionApproved = true;
+            if (tool.RiskLevel == ToolRiskLevel.Mutating)
+            {
+                _sessionApproved = true;
+            }
             return ApprovalDecision.Approved;
         }
 

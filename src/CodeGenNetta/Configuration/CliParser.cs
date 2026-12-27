@@ -51,6 +51,11 @@ public sealed record CliParseResult
     public bool UseDataAnnotations { get; set; }
     public bool UseDatabaseNames { get; set; }
     public bool WriteDevConnectionString { get; set; }
+    public bool AuditSchema { get; set; }
+    public bool PreMigrate { get; set; }
+    public string? PreMigrateTargetDatabase { get; set; }
+    public bool PreMigrateNoData { get; set; }
+    public bool ApprovePreMigration { get; set; }
     public bool FallbackToDeterministic { get; set; }
     public bool Verbose { get; set; }
     public bool JsonLogs { get; set; }
@@ -269,6 +274,22 @@ public static class CliParser
                 case "--write-dev-connection-string":
                     result.WriteDevConnectionString = true;
                     break;
+                case "--audit-schema":
+                    result.AuditSchema = true;
+                    break;
+                case "--premigrate":
+                    result.PreMigrate = true;
+                    break;
+                case "--premigrate-db":
+                    if (!TryReadValue(out string pmDb)) return Fail($"Missing value for {key}.");
+                    result.PreMigrateTargetDatabase = pmDb;
+                    break;
+                case "--premigrate-no-data":
+                    result.PreMigrateNoData = true;
+                    break;
+                case "--approve-premigration":
+                    result.ApprovePreMigration = true;
+                    break;
                 case "--fallback":
                     result.FallbackToDeterministic = true;
                     break;
@@ -367,6 +388,12 @@ public static class CliParser
           --write-dev-connection-string
                                       Write connection string into appsettings.Development.json
                                       (default stores a placeholder in appsettings.json)
+          --audit-schema              Audit source SQL Server schema for legacy design issues
+          --premigrate                Stage messy legacy DB into a new modernized DB before codegen
+                                      (requires interactive approval or --approve-premigration)
+          --premigrate-db <name>      Target name for the new modernized database
+          --premigrate-no-data        Create modernized schema only without copying table rows
+          --approve-premigration      Explicitly approve creating the pre-migration database
           --dry-run                   Simulate mutating operations without modifying disk/DB
           --force                     Allow overwriting an existing non-empty directory
           --resume <runId>            Resume a checkpointed run
@@ -376,7 +403,7 @@ public static class CliParser
 
         AGENT OPTIONS:
           -g, --goal <text>           Custom migration goal for the supervisor agent
-          --provider <name>           auto | gemini | openai
+          --provider <name>           auto | gemini | anthropic | openai
           --model <name>              Override balanced model (pins all tiers if fast/reasoning omitted)
           --model-fast <name>         Override Fast-tier model (scaffolding, compaction, reflection)
           --model-reasoning <name>    Override Reasoning-tier model (planning, build repair, escalation)
@@ -390,6 +417,7 @@ public static class CliParser
 
         ENVIRONMENT VARIABLES:
           GEMINI_API_KEY              API key for Google Gemini (generativelanguage.googleapis.com)
+          ANTHROPIC_API_KEY           API key for Anthropic Claude (api.anthropic.com)
           OPENAI_API_KEY              API key for OpenAI or OpenAI-compatible endpoint
           CODEGENNETTA_CONNECTION_STRING
                                       Optional fallback when connectionString arg is omitted

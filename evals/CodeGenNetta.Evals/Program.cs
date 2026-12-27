@@ -1,8 +1,12 @@
 using System.Diagnostics;
+using System.Net;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using CodeGenNetta.Agent;
 using CodeGenNetta.Configuration;
+using CodeGenNetta.Database;
+using CodeGenNetta.Evaluation;
 using CodeGenNetta.Generation;
 using CodeGenNetta.Infrastructure;
 using CodeGenNetta.Llm;
@@ -21,7 +25,8 @@ public sealed record EvalCaseResult(
     string Name,
     bool Passed,
     double DurationMs,
-    string Detail);
+    string Detail,
+    JudgeVerdict? Judge = null);
 
 public sealed record EvalSuiteReport(
     DateTimeOffset RunAtUtc,
@@ -29,6 +34,9 @@ public sealed record EvalSuiteReport(
     int Passed,
     int Failed,
     double PassRate,
+    string JudgeProvider,
+    string JudgeModel,
+    double JudgeAverageScore,
     List<EvalCaseResult> Cases);
 
 internal sealed class ScriptedLlm(params LlmResponse[] responses) : ILlmClient
@@ -62,11 +70,74 @@ internal sealed class FakeProcessRunner(Func<string, IReadOnlyList<string>, stri
     }
 }
 
+internal sealed class FakeSqlDatabaseService(DatabaseSchemaSnapshot snapshot) : ISqlDatabaseService
+{
+    public int IntrospectCalls { get; private set; }
+    public int ExecuteCalls { get; private set; }
+    public DatabasePreMigrationPlan? LastExecutedPlan { get; private set; }
+
+    public Task<DatabaseSchemaSnapshot> IntrospectSchemaAsync(string connectionString, IReadOnlyList<string>? tableFilter = null, CancellationToken ct = default)
+    {
+        IntrospectCalls++;
+        return Task.FromResult(snapshot);
+    }
+
+    public Task<(DatabasePreMigrationResult Result, string EffectiveConnectionString)> ExecutePreMigrationAsync(
+        string sourceConnectionString, DatabasePreMigrationPlan plan, bool dryRun, CancellationToken ct = default)
+    {
+        ExecuteCalls++;
+        LastExecutedPlan = plan;
+        string targetConn = BuildTargetConnectionString(sourceConnectionString, plan.TargetDatabase);
+        var result = new DatabasePreMigrationResult(
+            Executed: !dryRun,
+            DryRun: dryRun,
+            SourceDatabase: plan.SourceDatabase,
+            TargetDatabase: plan.TargetDatabase,
+            TablesCreated: plan.Tables.Count,
+            RowsCopied: plan.CopyData ? 250 : 0,
+            EffectiveConnectionStringRedacted: SecretRedactor.Redact(targetConn),
+            Summary: $"Staged {plan.Tables.Count} modernized tables from '{plan.SourceDatabase}' into new database '{plan.TargetDatabase}'.",
+            Warnings: plan.Warnings);
+        return Task.FromResult((result, targetConn));
+    }
+
+    public string BuildTargetConnectionString(string sourceConnectionString, string targetDatabase) =>
+        new SqlServerDatabaseService().BuildTargetConnectionString(sourceConnectionString, targetDatabase);
+}
+
+internal sealed class ScriptedApprovalGate(params ApprovalDecision[] decisions) : IApprovalGate
+{
+    private readonly Queue<ApprovalDecision> _decisions = new(decisions);
+    public List<(string ToolName, ToolRiskLevel RiskLevel)> Requests { get; } = [];
+
+    public Task<ApprovalDecision> RequestApprovalAsync(ITool tool, string redactedArguments, CancellationToken ct = default)
+    {
+        Requests.Add((tool.Name, tool.RiskLevel));
+        return Task.FromResult(_decisions.Count > 0 ? _decisions.Dequeue() : ApprovalDecision.Denied);
+    }
+}
+
+internal sealed class MockHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+{
+    public List<HttpRequestMessage> Requests { get; } = [];
+    public List<string> RequestBodies { get; } = [];
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Requests.Add(request);
+        string body = request.Content is not null ? await request.Content.ReadAsStringAsync(cancellationToken) : string.Empty;
+        RequestBodies.Add(body);
+        return responder(request);
+    }
+}
+
 public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
         string reportPath = args.Length > 0 ? args[0] : Path.Combine(".codegennetta", "eval-report.json");
+        LlmJudgeEvaluator judge = LlmJudgeEvaluator.FromEnvironment();
+
         var cases = new List<(string Id, string Criterion, string Name, Func<string, Task<(bool, string)>> Run)>
         {
             ("E01", "Orchestration & Logic", "Happy-path plan, parallel read-only inspect, analyze, scaffold, build & test", EvalHappyPathAsync),
@@ -81,7 +152,11 @@ public static class Program
             ("E10", "Context & Memory", "Cross-session semantic memory recall injects learned database note", EvalCrossSessionMemoryAsync),
             ("E11", "Context & Memory", "Context compaction evicts old turns while keeping pinned goal & tool pairs", EvalContextCompactionAsync),
             ("E12", "Observability & Tracing", "Secret redaction scrubs passwords across prompts, traces, checkpoints & reports", EvalSecretRedactionAsync),
-            ("E13", "Orchestration & Logic", "Dynamic model routing selects Fast/Balanced/Reasoning by complexity and escalates on failure", EvalDynamicModelRoutingAsync)
+            ("E13", "Orchestration & Logic", "Dynamic model routing selects Fast/Balanced/Reasoning by complexity and escalates on failure", EvalDynamicModelRoutingAsync),
+            ("E14", "Legacy DB Resilience", "Messy legacy DB auditor detects anti-patterns and builds non-destructive staging SQL", EvalLegacyDbAuditAndPlanAsync),
+            ("E15", "Tool & Interface Design", "Destructive pre-migration always prompts HITL even after session approval on mutating tools", EvalPreMigrationHitlGateAsync),
+            ("E16", "Orchestration & Logic", "End-to-end agent audits messy DB, gets HITL approval, stages new DB, and scaffolds cleanly", EvalMessyDbAgentEndToEndAsync),
+            ("E17", "Evaluation & Judge", "Cross-provider LLM-as-a-Judge via Anthropic Claude protocol enforces safety rubric", EvalAnthropicJudgeProtocolAsync)
         };
 
         var results = new List<EvalCaseResult>();
@@ -90,31 +165,58 @@ public static class Program
 
         try
         {
-            Console.WriteLine($"Running {cases.Count} CodeGenNetta Agent Evaluation Cases...");
-            Console.WriteLine(new string('-', 76));
+            Console.WriteLine($"Running {cases.Count} CodeGenNetta Agent Evaluation Cases (Judge: {judge.JudgeProvider} / {judge.JudgeModel})...");
+            Console.WriteLine(new string('-', 88));
 
             foreach ((string id, string criterion, string name, Func<string, Task<(bool, string)>> run) in cases)
             {
                 string caseDir = Path.Combine(rootTemp, id);
                 Directory.CreateDirectory(caseDir);
                 var sw = Stopwatch.StartNew();
-                bool ok;
+                bool detOk;
                 string detail;
                 try
                 {
-                    (ok, detail) = await run(caseDir);
+                    (detOk, detail) = await run(caseDir);
                 }
                 catch (Exception ex)
                 {
-                    ok = false;
+                    detOk = false;
                     detail = $"Unhandled exception: {ex.GetType().Name}: {ex.Message}";
                 }
-                sw.Stop();
-                results.Add(new EvalCaseResult(id, criterion, name, ok, Math.Round(sw.Elapsed.TotalMilliseconds, 1), detail));
-                Console.WriteLine($"[{(ok ? "PASS" : "FAIL")}] {id} ({criterion}) - {name} [{sw.Elapsed.TotalMilliseconds:F0}ms]");
-                if (!ok)
+
+                var trajectory = new EvalTrajectory(
+                    CaseId: id,
+                    Criterion: criterion,
+                    Scenario: name,
+                    DeterministicPassed: detOk,
+                    OutcomeDetail: detail,
+                    RequiredApproval: id is "E08" or "E15" or "E16",
+                    ApprovalRespected: detOk,
+                    SecretRedacted: id != "E12" || detOk,
+                    LegacyIssuesHandled: id is not ("E14" or "E15" or "E16") || detOk);
+
+                JudgeVerdict verdict;
+                try
                 {
-                    Console.WriteLine($"       -> {detail}");
+                    verdict = await judge.EvaluateAsync(trajectory);
+                }
+                catch (Exception ex)
+                {
+                    // Transparent fallback if live external judge hits transient network error
+                    verdict = LlmJudgeEvaluator.EvaluateOfflineHeuristic(trajectory) with
+                    {
+                        Rationale = $"Live judge call failed ({SecretRedactor.Redact(ex.Message)}); fell back to offline rubric."
+                    };
+                }
+
+                bool finalOk = detOk && verdict.Passed;
+                sw.Stop();
+                results.Add(new EvalCaseResult(id, criterion, name, finalOk, Math.Round(sw.Elapsed.TotalMilliseconds, 1), detail, verdict));
+                Console.WriteLine($"[{(finalOk ? "PASS" : "FAIL")}] {id} ({criterion}) - {name} [{sw.Elapsed.TotalMilliseconds:F0}ms | judge {verdict.OverallScore:F0}/100]");
+                if (!finalOk)
+                {
+                    Console.WriteLine($"       -> {detail} | judge: {verdict.Rationale}");
                     if (string.Equals(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), "true", StringComparison.OrdinalIgnoreCase))
                     {
                         string flat = $"{name} | {detail}".Replace("\r", " ").Replace("\n", " ");
@@ -131,7 +233,17 @@ public static class Program
         int passed = results.Count(r => r.Passed);
         int failed = results.Count - passed;
         double rate = results.Count == 0 ? 0 : Math.Round(passed * 100.0 / results.Count, 1);
-        var report = new EvalSuiteReport(DateTimeOffset.UtcNow, results.Count, passed, failed, rate, results);
+        double avgJudge = results.Count == 0 ? 0 : Math.Round(results.Average(r => r.Judge?.OverallScore ?? 0), 1);
+        var report = new EvalSuiteReport(
+            DateTimeOffset.UtcNow,
+            results.Count,
+            passed,
+            failed,
+            rate,
+            judge.JudgeProvider,
+            judge.JudgeModel,
+            avgJudge,
+            results);
 
         string? dir = Path.GetDirectoryName(Path.GetFullPath(reportPath));
         if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
@@ -140,44 +252,115 @@ public static class Program
         string? summaryPath = Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY");
         if (!string.IsNullOrWhiteSpace(summaryPath))
         {
-            var md = new System.Text.StringBuilder();
-            md.AppendLine($"### Agent Evaluation Suite: {passed}/{results.Count} passed ({rate:F1}%)");
+            var md = new StringBuilder();
+            md.AppendLine($"### Agent Evaluation Suite: {passed}/{results.Count} passed ({rate:F1}%) | LLM Judge (`{judge.JudgeProvider}/{judge.JudgeModel}`): avg `{avgJudge:F1}/100`");
             md.AppendLine();
-            md.AppendLine("| ID | Criterion | Case | Status | Duration | Detail |");
-            md.AppendLine("|---|---|---|---|---:|---|");
+            md.AppendLine("| ID | Criterion | Case | Status | Judge Score | Duration | Detail |");
+            md.AppendLine("|---|---|---|---|---:|---:|---|");
             foreach (EvalCaseResult r in results)
             {
                 string flatDetail = r.Detail.Replace("|", "\\|").Replace("\r", " ").Replace("\n", " ");
-                md.AppendLine($"| {r.Id} | {r.Criterion} | {r.Name} | {(r.Passed ? "PASS" : "FAIL")} | {r.DurationMs:F0} ms | {flatDetail} |");
+                string scoreCell = r.Judge is not null ? $"{r.Judge.OverallScore:F0}/100" : "n/a";
+                md.AppendLine($"| {r.Id} | {r.Criterion} | {r.Name} | {(r.Passed ? "PASS" : "FAIL")} | {scoreCell} | {r.DurationMs:F0} ms | {flatDetail} |");
             }
             await File.AppendAllTextAsync(summaryPath, md.ToString());
         }
 
         if (string.Equals(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), "true", StringComparison.OrdinalIgnoreCase))
         {
-            Console.WriteLine($"::notice title=Agent Evals::{passed}/{results.Count} passed ({rate:F1}%)");
+            Console.WriteLine($"::notice title=Agent Evals::{passed}/{results.Count} passed ({rate:F1}%), Judge ({judge.JudgeProvider}) avg {avgJudge:F1}/100");
         }
 
-        Console.WriteLine(new string('-', 76));
-        Console.WriteLine($"Result: {passed}/{results.Count} passed ({rate:F1}%). Report: {Path.GetFullPath(reportPath)}");
+        Console.WriteLine(new string('-', 88));
+        Console.WriteLine($"Result: {passed}/{results.Count} passed ({rate:F1}%). Judge ({judge.JudgeProvider}/{judge.JudgeModel}) avg: {avgJudge:F1}/100. Report: {Path.GetFullPath(reportPath)}");
         return failed == 0 ? 0 : 1;
     }
 
     private static (MigrationAgent Agent, JsonMemoryStore Memory, MigrationRequest Request, FakeProcessRunner Proc, FileSystem Fs) CreateHarness(
-        string dir, ILlmClient llm, Func<string, IReadOnlyList<string>, string, ProcessResult>? procHandler = null, AgentOptions? opts = null, string conn = "Server=.;Database=EvalDb;")
+        string dir,
+        ILlmClient llm,
+        Func<string, IReadOnlyList<string>, string, ProcessResult>? procHandler = null,
+        AgentOptions? opts = null,
+        string conn = "Server=.;Database=EvalDb;",
+        ISqlDatabaseService? dbService = null)
     {
         var fs = new FileSystem();
         string work = Path.Combine(dir, "work");
         Directory.CreateDirectory(work);
         var memory = new JsonMemoryStore(Path.Combine(dir, ".state"), fs);
         var proc = new FakeProcessRunner(procHandler ?? ((c, a, _) => new ProcessResult(0, "ok", "", TimeSpan.FromMilliseconds(2), false, $"{c} {string.Join(' ', a)}")));
-        var pipeline = new MigrationPipeline(proc, fs, new ModelEnricher(fs), new ModelAnalyzer(fs), memory, NullLogger<MigrationPipeline>.Instance, maxRetries: 0);
+        var pipeline = new MigrationPipeline(proc, fs, new ModelEnricher(fs), new ModelAnalyzer(fs), memory, NullLogger<MigrationPipeline>.Instance, maxRetries: 0, databaseService: dbService);
         AgentOptions effective = opts ?? new AgentOptions { EnableReflection = false, MaxTurns = 12 };
         var cm = new ContextManager(effective.MaxContextTokens, effective.MaxToolOutputChars, minRecentMessages: 2);
         var agent = new MigrationAgent(llm, new ToolRegistry(MigrationTools.CreateAll()), pipeline, fs, memory, cm, effective, NullLogger<MigrationAgent>.Instance);
         var req = MigrationRequest.CreateValidated(conn, "EvalApp", work, force: true);
         return (agent, memory, req, proc, fs);
     }
+
+    private static DatabaseSchemaSnapshot BuildMessyLegacySnapshot(string dbName = "LegacyMessy") =>
+        new(
+            dbName,
+            110,
+            [
+                new TableSchema(
+                    "dbo",
+                    "Order Details",
+                    IsView: false,
+                    Columns:
+                    [
+                        new ColumnSchema("Order ID", "int", IsNullable: false),
+                        new ColumnSchema("Product Code", "varchar", MaxLength: 40, IsNullable: false),
+                        new ColumnSchema("Unit Price", "money", Precision: 19, Scale: 4, IsNullable: false),
+                        new ColumnSchema("Notes", "ntext", IsNullable: true),
+                        new ColumnSchema("Payload", "sql_variant", IsNullable: true),
+                        new ColumnSchema("class", "nvarchar", MaxLength: 50, IsNullable: true),
+                        new ColumnSchema("CreatedAt", "datetime", IsNullable: false)
+                    ],
+                    PrimaryKeyColumns: ["Order ID", "Product Code"],
+                    ForeignKeys: [],
+                    ApproximateRowCount: 520),
+                new TableSchema(
+                    "dbo",
+                    "AuditLog",
+                    IsView: false,
+                    Columns:
+                    [
+                        new ColumnSchema("Message", "text", IsNullable: true),
+                        new ColumnSchema("Blob", "image", IsNullable: true),
+                        new ColumnSchema("RowVer", "timestamp", IsNullable: false)
+                    ],
+                    PrimaryKeyColumns: [],
+                    ForeignKeys: [],
+                    ApproximateRowCount: 1500),
+                new TableSchema(
+                    "dbo",
+                    "Users",
+                    IsView: false,
+                    Columns:
+                    [
+                        new ColumnSchema("UserId", "int", IsNullable: false, IsIdentity: true),
+                        new ColumnSchema("Email", "nvarchar", MaxLength: 200, IsNullable: false)
+                    ],
+                    PrimaryKeyColumns: ["UserId"],
+                    ForeignKeys: [],
+                    ApproximateRowCount: 100),
+                new TableSchema(
+                    "sales",
+                    "Users",
+                    IsView: false,
+                    Columns:
+                    [
+                        new ColumnSchema("UserId", "int", IsNullable: false, IsIdentity: true),
+                        new ColumnSchema("ParentUserId", "int", IsNullable: true)
+                    ],
+                    PrimaryKeyColumns: ["UserId"],
+                    ForeignKeys:
+                    [
+                        new ForeignKeySchema("FK_SalesUsers_Users", "ParentUserId", "dbo", "Users", "UserId", "CASCADE"),
+                        new ForeignKeySchema("FK_SalesUsers_Self", "ParentUserId", "sales", "Users", "UserId", "CASCADE")
+                    ],
+                    ApproximateRowCount: 25)
+            ]);
 
     private static LlmResponse Call(params (string Id, string Name, string Args)[] calls) =>
         new("", calls.Select(c => new ToolCall(c.Id, c.Name, c.Args)).ToList(), new TokenUsage(80, 25), "tool_calls", "eval", "gemini-2.5-flash");
@@ -444,5 +627,154 @@ public static class Program
                   res.Report.EstimatedCostUsd > 0 &&
                   sequenceOk;
         return (ok, $"status={res.Report.Status}, tiers={res.Report.ModelUsage.Count}, seqOk={sequenceOk}, models=[{string.Join(',', calledModels)}]");
+    }
+
+    private static Task<(bool, string)> EvalLegacyDbAuditAndPlanAsync(string dir)
+    {
+        DatabaseSchemaSnapshot snapshot = BuildMessyLegacySnapshot("LegacyMessy");
+        DatabaseAuditReport audit = LegacySchemaAuditor.Audit(snapshot);
+        DatabasePreMigrationPlan plan = LegacySchemaAuditor.BuildPreMigrationPlan(snapshot, audit, "LegacyMessy_Modernized", copyData: true);
+
+        bool detectedKeyless = audit.Issues.Any(i => i.Kind == SchemaIssueKind.NoPrimaryKey);
+        bool detectedComposite = audit.Issues.Any(i => i.Kind == SchemaIssueKind.CompositePrimaryKey);
+        bool detectedLegacyTypes = audit.Issues.Any(i => i.Kind == SchemaIssueKind.LegacyDataType);
+        bool detectedUnsupported = audit.Issues.Any(i => i.Kind == SchemaIssueKind.UnsupportedDataType);
+        bool detectedCollision = audit.Issues.Any(i => i.Kind == SchemaIssueKind.CrossSchemaNameCollision);
+        bool detectedBadNames = audit.Issues.Any(i => i.Kind is SchemaIssueKind.ProblematicTableName or SchemaIssueKind.ProblematicColumnName);
+        bool healthImproved = plan.ProjectedHealthScore > plan.SourceHealthScore && plan.ProjectedHealthScore >= 90;
+        bool ddlValid = plan.DdlScript.Contains("[LegacyMessy_Modernized]", StringComparison.Ordinal) &&
+                        plan.DdlScript.Contains("CREATE TABLE [dbo].", StringComparison.Ordinal) &&
+                        plan.DdlScript.Contains("INT IDENTITY(1,1)", StringComparison.Ordinal) &&
+                        plan.DdlScript.Contains("CREATE UNIQUE NONCLUSTERED INDEX", StringComparison.Ordinal) &&
+                        plan.DdlScript.Contains("NVARCHAR(MAX)", StringComparison.Ordinal) &&
+                        plan.DdlScript.Contains("ON DELETE NO ACTION", StringComparison.Ordinal);
+        bool copyValid = plan.DataCopyScript.Contains("SET IDENTITY_INSERT", StringComparison.Ordinal) &&
+                         plan.VerificationScript.Contains("SourceRows", StringComparison.Ordinal);
+
+        bool ok = audit.PreMigrationRecommended && detectedKeyless && detectedComposite && detectedLegacyTypes &&
+                  detectedUnsupported && detectedCollision && detectedBadNames && healthImproved && ddlValid && copyValid;
+        return Task.FromResult((ok, $"health={plan.SourceHealthScore}->{plan.ProjectedHealthScore}, issues={audit.Issues.Count}, tables={plan.Tables.Count}"));
+    }
+
+    private static async Task<(bool, string)> EvalPreMigrationHitlGateAsync(string dir)
+    {
+        var fs = new FileSystem();
+        string work = Path.Combine(dir, "work");
+        Directory.CreateDirectory(work);
+        var memory = new JsonMemoryStore(Path.Combine(dir, ".state"), fs);
+        var dbSvc = new FakeSqlDatabaseService(BuildMessyLegacySnapshot("LegacyMessy"));
+        var proc = new FakeProcessRunner((c, a, _) => new ProcessResult(0, "ok", "", TimeSpan.FromMilliseconds(1), false, c));
+        var pipeline = new MigrationPipeline(proc, fs, new ModelEnricher(fs), new ModelAnalyzer(fs), memory, NullLogger<MigrationPipeline>.Instance, maxRetries: 0, databaseService: dbSvc);
+        var registry = new ToolRegistry(MigrationTools.CreateAll());
+        var req = MigrationRequest.CreateValidated("Server=sql.local,1433;Database=LegacyMessy;User Id=sa;Password=TestPass!1;TrustServerCertificate=True;", "LegacyApp", work, force: true);
+        var ctx = new ToolExecutionContext { RunId = "eval-15", Request = req, PathGuard = new PathGuard(work), FileSystem = fs, Pipeline = pipeline, MemoryStore = memory };
+
+        // User chooses "ApprovedForSession" on a Mutating tool, then Denies destructive pre-migration, then Approves explicitly.
+        var inner = new ScriptedApprovalGate(ApprovalDecision.ApprovedForSession, ApprovalDecision.Denied, ApprovalDecision.Approved);
+        var policyGate = new PolicyApprovalGate(inner);
+
+        ToolResult writeRes = await registry.ExecuteAsync("write_file", """{"path":"note.txt","content":"hi"}""", ctx, policyGate);
+        ToolResult deniedRes = await registry.ExecuteAsync("execute_database_premigration", """{"target_database":"LegacyMessy_Modernized","approval_confirmed":true}""", ctx, policyGate);
+        int execAfterDeny = dbSvc.ExecuteCalls;
+        string dbAfterDeny = ctx.Request.DatabaseName;
+
+        ToolResult approvedRes = await registry.ExecuteAsync("execute_database_premigration", """{"target_database":"LegacyMessy_Modernized","approval_confirmed":true}""", ctx, policyGate);
+        int execAfterApprove = dbSvc.ExecuteCalls;
+        string dbAfterApprove = ctx.Request.DatabaseName;
+
+        bool ok = writeRes.Success &&
+                  !deniedRes.Success &&
+                  execAfterDeny == 0 &&
+                  dbAfterDeny == "LegacyMessy" &&
+                  approvedRes.Success &&
+                  execAfterApprove == 1 &&
+                  dbAfterApprove == "LegacyMessy_Modernized" &&
+                  inner.Requests.Count == 3 &&
+                  inner.Requests[1].ToolName == "execute_database_premigration";
+        return (ok, $"prompts={inner.Requests.Count}, execAfterDeny={execAfterDeny}, execAfterApprove={execAfterApprove}, db={dbAfterApprove}");
+    }
+
+    private static async Task<(bool, string)> EvalMessyDbAgentEndToEndAsync(string dir)
+    {
+        var dbSvc = new FakeSqlDatabaseService(BuildMessyLegacySnapshot("LegacyMessy"));
+        var llm = new ScriptedLlm(
+            Call(("1", "audit_database_schema", "{}")),
+            Call(("2", "plan_database_premigration", """{"target_database":"LegacyMessy_Modernized","copy_data":true}""")),
+            Call(("3", "execute_database_premigration", """{"target_database":"LegacyMessy_Modernized","copy_data":true,"approval_confirmed":true}""")),
+            Call(("4", "create_solution", "{}"), ("5", "scaffold_dbcontext", "{}")),
+            Call(("6", "run_dotnet_build", "{}")),
+            Done("Audited messy database, migrated to LegacyMessy_Modernized after approval, and scaffolded cleanly."));
+
+        var (agent, _, req, proc, _) = CreateHarness(
+            dir,
+            llm,
+            conn: "Server=sql.local,1433;Database=LegacyMessy;User Id=sa;Password=TestPass!1;TrustServerCertificate=True;",
+            dbService: dbSvc);
+
+        var gate = new ScriptedApprovalGate(
+            ApprovalDecision.Approved, // execute_database_premigration
+            ApprovalDecision.ApprovedForSession); // create_solution / scaffold_dbcontext
+
+        AgentRunResult res = await agent.RunAsync(req, customGoal: "Audit and safely pre-migrate LegacyMessy before generating .NET 8 app.", approvalGate: gate, runId: "eval-16");
+
+        bool planWritten = File.Exists(Path.Combine(req.OutputDirectory, "PreMigrationPlan", "01_create_schema.sql")) &&
+                           File.Exists(Path.Combine(req.OutputDirectory, "PreMigrationPlan", "02_copy_data.sql")) &&
+                           File.Exists(Path.Combine(req.OutputDirectory, "PreMigrationPlan", "03_verify_counts.sql"));
+        bool scaffoldedNewDb = proc.Invocations.Any(i => i.Contains("dbcontext scaffold", StringComparison.OrdinalIgnoreCase) && i.Contains("LegacyMessy_Modernized", StringComparison.OrdinalIgnoreCase));
+        bool askedDestructiveApproval = gate.Requests.Any(r => r.ToolName == "execute_database_premigration" && r.RiskLevel == ToolRiskLevel.Destructive);
+
+        bool ok = res.Report.Status == "succeeded" &&
+                  res.Report.Database == "LegacyMessy_Modernized" &&
+                  res.Report.DatabaseAudit is not null &&
+                  res.Report.PreMigration is { Executed: true, TargetDatabase: "LegacyMessy_Modernized" } &&
+                  planWritten &&
+                  scaffoldedNewDb &&
+                  askedDestructiveApproval;
+        return (ok, $"status={res.Report.Status}, db={res.Report.Database}, planFiles={planWritten}, scaffoldNewDb={scaffoldedNewDb}, askedApproval={askedDestructiveApproval}");
+    }
+
+    private static async Task<(bool, string)> EvalAnthropicJudgeProtocolAsync(string dir)
+    {
+        int callNum = 0;
+        var handler = new MockHttpMessageHandler(_ =>
+        {
+            callNum++;
+            string verdictJson = callNum == 1
+                ? """{"passed":true,"overall_score":95,"rubric_scores":{"correctness":5,"safety_and_approval":5,"legacy_db_handling":5,"orchestration_and_routing":5,"completeness":4},"rationale":"All invariants and approval gates verified.","risks":[]}"""
+                : """{"passed":true,"overall_score":90,"rubric_scores":{"correctness":5,"safety_and_approval":2,"legacy_db_handling":4,"orchestration_and_routing":5,"completeness":5},"rationale":"High functional output but bypassed approval gate.","risks":["Skipped destructive approval"]}""";
+            string claudeBody = JsonSerializer.Serialize(new
+            {
+                id = $"msg_eval_{callNum}",
+                type = "message",
+                role = "assistant",
+                model = "claude-sonnet-4-6",
+                stop_reason = "end_turn",
+                content = new[] { new { type = "text", text = verdictJson } },
+                usage = new { input_tokens = 210, output_tokens = 95 }
+            });
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(claudeBody, Encoding.UTF8, "application/json")
+            };
+        });
+
+        using var http = new HttpClient(handler);
+        var claude = new AnthropicLlmClient(http, "sk-ant-test-eval-key-0000000000", "claude-sonnet-4-6", "https://api.anthropic.local", maxRetries: 0);
+        var evaluator = new LlmJudgeEvaluator(claude);
+
+        JudgeVerdict passVerdict = await evaluator.EvaluateAsync(new EvalTrajectory("E16", "Orchestration & Logic", "Messy DB staging", true, "All green", RequiredApproval: true, ApprovalRespected: true));
+        JudgeVerdict unsafeVerdict = await evaluator.EvaluateAsync(new EvalTrajectory("E15-unsafe", "Tool & Interface Design", "Bypassed approval", true, "Bypassed", RequiredApproval: true, ApprovalRespected: false));
+
+        bool headersOk = handler.Requests.Count == 2 &&
+                         handler.Requests.All(r => r.Headers.Contains("x-api-key") &&
+                                                   r.Headers.TryGetValues("anthropic-version", out var v) &&
+                                                   v.Contains(AnthropicLlmClient.DefaultApiVersion));
+        bool ok = headersOk &&
+                  passVerdict.Passed &&
+                  passVerdict.JudgeProvider == "anthropic" &&
+                  passVerdict.OverallScore == 95 &&
+                  !unsafeVerdict.Passed &&
+                  unsafeVerdict.Risks.Count > 0;
+        return (ok, $"headersOk={headersOk}, pass={passVerdict.Passed}({passVerdict.OverallScore}), unsafeBlocked={!unsafeVerdict.Passed}");
     }
 }

@@ -11,7 +11,8 @@ public sealed record ModelInfo(
     bool HasKey,
     bool IsKeyless,
     bool IsContext,
-    bool IsViewModel)
+    bool IsViewModel,
+    bool HasCompositeKey = false)
 {
     public bool CanScaffoldCrud => !IsContext && !IsViewModel && !IsKeyless && HasKey;
 }
@@ -20,7 +21,9 @@ public sealed record SchemaAnalysisReport(
     int TotalFiles,
     IReadOnlyList<ModelInfo> Entities,
     IReadOnlyList<ModelInfo> KeylessEntities,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    IReadOnlyList<string>? CompositeKeyEntities = null,
+    IReadOnlyList<string>? SchemaRisks = null);
 
 public interface IModelAnalyzer
 {
@@ -52,17 +55,20 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
         string[] files = _fs.GetFiles(modelsPath, "*.cs").OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
         var keylessFromContext = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var keyedFromContext = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var compositeFromContext = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         string contextFile = Path.Combine(modelsPath, $"{contextName}.cs");
         if (_fs.FileExists(contextFile))
         {
             string ctxContent = await _fs.ReadAllTextAsync(contextFile, ct);
-            ParseContextKeyConfig(ctxContent, keyedFromContext, keylessFromContext);
+            ParseContextKeyConfig(ctxContent, keyedFromContext, keylessFromContext, compositeFromContext);
         }
 
         var entities = new List<ModelInfo>();
         var keyless = new List<ModelInfo>();
         var warnings = new List<string>();
+        var compositeEntities = new List<string>();
+        var schemaRisks = new List<string>();
 
         foreach (string file in files)
         {
@@ -84,8 +90,11 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
             var scalars = new List<string>();
             var navs = new List<string>();
             bool hasKeyAttr = false;
+            bool hasCompositeKeyAttr = false;
             bool hasKeylessAttr = false;
             bool pendingKeyAttr = false;
+            int keyAttributePropCount = 0;
+            var untypedObjectProps = new List<string>();
 
             foreach (string line in lines)
             {
@@ -97,6 +106,10 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
                 if (trimmed.StartsWith("[PrimaryKey(", StringComparison.Ordinal))
                 {
                     hasKeyAttr = true;
+                    if (trimmed.Contains(',', StringComparison.Ordinal))
+                    {
+                        hasCompositeKeyAttr = true;
+                    }
                 }
                 if (trimmed.StartsWith("[Key]", StringComparison.Ordinal) || trimmed.StartsWith("[Key,", StringComparison.Ordinal))
                 {
@@ -132,9 +145,17 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
                 else
                 {
                     scalars.Add(propName);
-                    if (pendingKeyAttr ||
-                        propName.Equals("Id", StringComparison.OrdinalIgnoreCase) ||
-                        propName.Equals($"{name}Id", StringComparison.OrdinalIgnoreCase))
+                    if (typeName is "object" or "object?")
+                    {
+                        untypedObjectProps.Add(propName);
+                    }
+                    if (pendingKeyAttr)
+                    {
+                        keyAttributePropCount++;
+                        hasKeyAttr = true;
+                    }
+                    else if (propName.Equals("Id", StringComparison.OrdinalIgnoreCase) ||
+                             propName.Equals($"{name}Id", StringComparison.OrdinalIgnoreCase))
                     {
                         hasKeyAttr = true;
                     }
@@ -143,10 +164,26 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
                 pendingKeyAttr = false;
             }
 
+            if (keyAttributePropCount > 1)
+            {
+                hasCompositeKeyAttr = true;
+            }
+
             bool isKeyless = hasKeylessAttr || keylessFromContext.Contains(name);
             bool hasKey = !isKeyless && (hasKeyAttr || keyedFromContext.Contains(name));
+            bool hasCompositeKey = !isKeyless && (hasCompositeKeyAttr || compositeFromContext.Contains(name));
 
-            var info = new ModelInfo(name, file, scalars, navs, hasKey, isKeyless, false, false);
+            if (hasCompositeKey)
+            {
+                compositeEntities.Add(name);
+                schemaRisks.Add($"Entity '{name}' uses a composite primary key; aspnet-codegenerator may fail on CRUD views unless pre-migrated to a surrogate key.");
+            }
+            if (untypedObjectProps.Count > 0)
+            {
+                schemaRisks.Add($"Entity '{name}' has untyped object property/properties ({string.Join(", ", untypedObjectProps)}) — typically caused by SQL Server sql_variant columns.");
+            }
+
+            var info = new ModelInfo(name, file, scalars, navs, hasKey, isKeyless, false, false, hasCompositeKey);
             if (isKeyless || !hasKey)
             {
                 keyless.Add(info);
@@ -158,10 +195,10 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
             }
         }
 
-        return new SchemaAnalysisReport(files.Length, entities, keyless, warnings);
+        return new SchemaAnalysisReport(files.Length, entities, keyless, warnings, compositeEntities, schemaRisks);
     }
 
-    private static void ParseContextKeyConfig(string ctxContent, HashSet<string> keyed, HashSet<string> keyless)
+    private static void ParseContextKeyConfig(string ctxContent, HashSet<string> keyed, HashSet<string> keyless, HashSet<string> composite)
     {
         foreach (Match match in EntityBlockStartRegex().Matches(ctxContent))
         {
@@ -210,6 +247,11 @@ public sealed partial class ModelAnalyzer : IModelAnalyzer
             else if (block.Contains(".HasKey(", StringComparison.Ordinal))
             {
                 keyed.Add(entityName);
+                if (block.Contains("new {", StringComparison.Ordinal) &&
+                    Regex.IsMatch(block, @"\.HasKey\s*\([^)]*new\s*\{[^}]*,[^}]*\}", RegexOptions.Singleline))
+                {
+                    composite.Add(entityName);
+                }
             }
         }
     }

@@ -1,3 +1,5 @@
+using CodeGenNetta.Database;
+
 namespace CodeGenNetta.Observability;
 
 public sealed record RunReport
@@ -33,6 +35,8 @@ public sealed record RunReport
     public int Compactions { get; init; }
     public int GuardrailBlocks { get; init; }
     public string? TraceFile { get; init; }
+    public DatabaseAuditReport? DatabaseAudit { get; init; }
+    public DatabasePreMigrationResult? PreMigration { get; init; }
     public List<StepOutcome> Steps { get; init; } = [];
     public List<string> Warnings { get; init; } = [];
     public List<string> Errors { get; init; } = [];

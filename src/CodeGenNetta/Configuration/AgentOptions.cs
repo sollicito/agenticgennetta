@@ -9,6 +9,10 @@ public sealed class AgentOptions
     public string GeminiFastModel { get; set; } = "gemini-2.5-flash-lite";
     public string GeminiModel { get; set; } = "gemini-2.5-flash";
     public string GeminiReasoningModel { get; set; } = "gemini-2.5-pro";
+    public string AnthropicFastModel { get; set; } = "claude-haiku-4-5";
+    public string AnthropicModel { get; set; } = "claude-sonnet-4-6";
+    public string AnthropicReasoningModel { get; set; } = "claude-opus-4-6";
+    public string AnthropicBaseUrl { get; set; } = "https://api.anthropic.com";
     public string OpenAiFastModel { get; set; } = "gpt-4.1-nano";
     public string OpenAiModel { get; set; } = "gpt-4o-mini";
     public string OpenAiReasoningModel { get; set; } = "gpt-4o";

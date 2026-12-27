@@ -18,6 +18,11 @@ public sealed record MigrationRequest
     public bool Force { get; init; }
     public string? ResumeRunId { get; init; }
     public int MaxParallelScaffolds { get; init; } = 1;
+    public bool AuditSchema { get; init; }
+    public bool PreMigrate { get; init; }
+    public string? PreMigrateTargetDatabase { get; init; }
+    public bool PreMigrateCopyData { get; init; } = true;
+    public bool PreMigrationApproved { get; init; }
 
     public string ContextName => $"{SolutionName}Context";
     public string ProjectPath => Path.Combine(OutputDirectory, SolutionName);
@@ -40,10 +45,19 @@ public sealed record MigrationRequest
         string? resumeRunId = null,
         int maxParallelScaffolds = 1,
         bool useDataAnnotations = false,
-        bool useDatabaseNames = false)
+        bool useDatabaseNames = false,
+        bool auditSchema = false,
+        bool preMigrate = false,
+        string? preMigrateTargetDatabase = null,
+        bool preMigrateCopyData = true,
+        bool preMigrationApproved = false)
     {
         string normalizedConn = InputValidator.NormalizeConnectionString(connectionString);
         InputValidator.ValidateSolutionName(solutionName);
+        if (!string.IsNullOrWhiteSpace(preMigrateTargetDatabase))
+        {
+            InputValidator.ValidateDatabaseName(preMigrateTargetDatabase.Trim());
+        }
         if (compatibilityLevel < 100 || compatibilityLevel > 200)
         {
             throw new ArgumentOutOfRangeException(nameof(compatibilityLevel), "Compatibility level must be between 100 and 200.");
@@ -72,7 +86,12 @@ public sealed record MigrationRequest
             DryRun = dryRun,
             Force = force,
             ResumeRunId = resumeRunId,
-            MaxParallelScaffolds = Math.Clamp(maxParallelScaffolds, 1, 16)
+            MaxParallelScaffolds = Math.Clamp(maxParallelScaffolds, 1, 16),
+            AuditSchema = auditSchema,
+            PreMigrate = preMigrate,
+            PreMigrateTargetDatabase = string.IsNullOrWhiteSpace(preMigrateTargetDatabase) ? null : preMigrateTargetDatabase.Trim(),
+            PreMigrateCopyData = preMigrateCopyData,
+            PreMigrationApproved = preMigrationApproved
         };
     }
 }

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using CodeGenNetta.Database;
 using CodeGenNetta.Generation;
 using CodeGenNetta.Infrastructure;
 using CodeGenNetta.Memory;
@@ -544,6 +545,133 @@ public static class MigrationTools
                 }
                 MemoryEntry entry = await ctx.MemoryStore.SaveMemoryAsync(category, content, scope, tags, 0.9, ct);
                 return ToolResult.Ok($"Saved memory '{entry.Id}' [{entry.Category}/{entry.Scope}].", entry);
+            }),
+
+        new DelegateTool(
+            "audit_database_schema",
+            "Inspect the source SQL Server database (read-only) for poorly designed or legacy schema issues (keyless heap tables, composite keys, deprecated text/ntext/image/sql_variant types, spaces/reserved keywords in identifiers, cross-schema collisions, cascade delete cycles) and compute a 0-100 health score.",
+            ToolRiskLevel.ReadOnly,
+            true,
+            EmptyObjectSchema,
+            async (_, ctx, ct) =>
+            {
+                if (ctx.DryRun)
+                {
+                    return ToolResult.Ok(
+                        $"[dry-run] Would introspect database '{ctx.Request.DatabaseName}' (read-only) and audit for legacy schema hazards.",
+                        new { dryRun = true, database = ctx.Request.DatabaseName });
+                }
+
+                (DatabaseSchemaSnapshot snapshot, DatabaseAuditReport audit) = await ctx.Pipeline.AuditDatabaseAsync(ctx.Request, ct);
+                ctx.LastSchemaSnapshot = snapshot;
+                ctx.LastAuditReport = audit;
+                return ToolResult.Ok(audit.Summary, audit);
+            }),
+
+        new DelegateTool(
+            "plan_database_premigration",
+            "Generate a non-destructive T-SQL pre-migration plan (DDL, safe data copy, and row-count verification scripts) to copy a poorly designed legacy database into a brand-new modernized database without altering the original. Writes reviewable scripts to PreMigrationPlan/ before asking for human approval.",
+            ToolRiskLevel.ReadOnly,
+            true,
+            """{"type":"object","properties":{"target_database":{"type":"string","minLength":1,"maxLength":120,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$","description":"Name of the brand-new staging database to create (must differ from source)."},"copy_data":{"type":"boolean","description":"Whether to generate safe INSERT...SELECT data-copy statements (default true)."}},"additionalProperties":false}""",
+            async (args, ctx, ct) =>
+            {
+                string? targetDb = GetOptionalString(args, "target_database");
+                bool copyData = GetOptionalBool(args, "copy_data") ?? true;
+
+                if (ctx.DryRun)
+                {
+                    string suggested = targetDb ?? LegacySchemaAuditor.SuggestModernizedDatabaseName(ctx.Request.DatabaseName);
+                    return ToolResult.Ok(
+                        $"[dry-run] Would build non-destructive pre-migration plan '{ctx.Request.DatabaseName}' -> '{suggested}' (copyData={copyData}).",
+                        new { dryRun = true, sourceDatabase = ctx.Request.DatabaseName, targetDatabase = suggested, copyData });
+                }
+
+                DatabaseSchemaSnapshot snapshot;
+                DatabaseAuditReport audit;
+                if (ctx.LastSchemaSnapshot is not null && ctx.LastAuditReport is not null)
+                {
+                    snapshot = ctx.LastSchemaSnapshot;
+                    audit = ctx.LastAuditReport;
+                }
+                else
+                {
+                    (snapshot, audit) = await ctx.Pipeline.AuditDatabaseAsync(ctx.Request, ct);
+                    ctx.LastSchemaSnapshot = snapshot;
+                    ctx.LastAuditReport = audit;
+                }
+
+                DatabasePreMigrationPlan plan = ctx.Pipeline.PlanPreMigration(snapshot, audit, targetDb, copyData);
+                ctx.LastPreMigrationPlan = plan;
+                string planDir = await ctx.Pipeline.WritePreMigrationArtifactsAsync(ctx.Request.OutputDirectory, audit, plan, ct);
+                return ToolResult.Ok(
+                    $"Prepared pre-migration plan '{plan.SourceDatabase}' -> '{plan.TargetDatabase}' ({plan.Tables.Count} table(s), health {plan.SourceHealthScore} -> {plan.ProjectedHealthScore}/100, copyData={plan.CopyData}). Reviewable SQL scripts written to '{planDir}'. Call execute_database_premigration to request human approval before executing.",
+                    new
+                    {
+                        plan.SourceDatabase,
+                        plan.TargetDatabase,
+                        plan.CopyData,
+                        plan.SourceHealthScore,
+                        plan.ProjectedHealthScore,
+                        tableCount = plan.Tables.Count,
+                        plan.Warnings,
+                        planDirectory = planDir
+                    });
+            }),
+
+        new DelegateTool(
+            "execute_database_premigration",
+            "DESTRUCTIVE / APPROVAL-REQUIRED: Create the brand-new modernized staging database, apply modernized DDL, optionally copy data from the untouched legacy database, and switch code generation to target the new database. Always requires explicit human-in-the-loop approval.",
+            ToolRiskLevel.Destructive,
+            false,
+            """{"type":"object","properties":{"approval_confirmed":{"type":"boolean","description":"Must be true to confirm the plan has been prepared for human approval."},"target_database":{"type":"string","minLength":1,"maxLength":120,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"copy_data":{"type":"boolean"}},"required":["approval_confirmed"],"additionalProperties":false}""",
+            async (args, ctx, ct) =>
+            {
+                if (!args.GetProperty("approval_confirmed").GetBoolean())
+                {
+                    return ToolResult.Fail(
+                        "APPROVAL_REQUIRED",
+                        "execute_database_premigration requires approval_confirmed=true after generating a reviewable plan with plan_database_premigration.",
+                        isRetryable: false);
+                }
+
+                string? targetDb = GetOptionalString(args, "target_database");
+                bool copyData = GetOptionalBool(args, "copy_data") ?? ctx.LastPreMigrationPlan?.CopyData ?? true;
+
+                if (ctx.DryRun)
+                {
+                    string suggested = targetDb ?? ctx.LastPreMigrationPlan?.TargetDatabase ?? LegacySchemaAuditor.SuggestModernizedDatabaseName(ctx.Request.DatabaseName);
+                    return ToolResult.Ok(
+                        $"[dry-run] Would execute approved pre-migration '{ctx.Request.DatabaseName}' -> '{suggested}' (copyData={copyData}) without modifying the source database.");
+                }
+
+                DatabasePreMigrationPlan plan;
+                if (ctx.LastPreMigrationPlan is not null &&
+                    (targetDb is null || ctx.LastPreMigrationPlan.TargetDatabase.Equals(targetDb, StringComparison.OrdinalIgnoreCase)) &&
+                    ctx.LastPreMigrationPlan.CopyData == copyData)
+                {
+                    plan = ctx.LastPreMigrationPlan;
+                }
+                else
+                {
+                    (DatabaseSchemaSnapshot snapshot, DatabaseAuditReport audit) = ctx.LastSchemaSnapshot is not null && ctx.LastAuditReport is not null
+                        ? (ctx.LastSchemaSnapshot, ctx.LastAuditReport)
+                        : await ctx.Pipeline.AuditDatabaseAsync(ctx.Request, ct);
+                    ctx.LastSchemaSnapshot = snapshot;
+                    ctx.LastAuditReport = audit;
+                    plan = ctx.Pipeline.PlanPreMigration(snapshot, audit, targetDb, copyData);
+                    ctx.LastPreMigrationPlan = plan;
+                    await ctx.Pipeline.WritePreMigrationArtifactsAsync(ctx.Request.OutputDirectory, audit, plan, ct);
+                }
+
+                (DatabasePreMigrationResult result, string effectiveConn) = await ctx.Pipeline.ExecutePreMigrationAsync(ctx.Request, plan, ct);
+                ctx.LastPreMigrationResult = result;
+                if (result.Executed)
+                {
+                    ctx.Request = ctx.Request with { ConnectionString = effectiveConn };
+                }
+
+                return ToolResult.Ok(result.Summary, result);
             }),
 
         new DelegateTool(

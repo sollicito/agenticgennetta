@@ -58,6 +58,26 @@ public static partial class InputValidator
         }
     }
 
+    private static readonly HashSet<string> ReservedSystemDatabases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "master", "model", "msdb", "tempdb"
+    };
+
+    public static void ValidateDatabaseName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || name.Length > 120 || !IdentifierRegex().IsMatch(name))
+        {
+            throw new ArgumentException(
+                $"Invalid target database name '{name}'. Must start with a letter or underscore and contain only letters, digits, and underscores (max 120 chars).",
+                nameof(name));
+        }
+
+        if (ReservedSystemDatabases.Contains(name))
+        {
+            throw new ArgumentException($"Target database name '{name}' cannot be a SQL Server system database.", nameof(name));
+        }
+    }
+
     public static void ValidateTableName(string name)
     {
         if (string.IsNullOrWhiteSpace(name) || name.Length > 128 || !TableNameRegex().IsMatch(name))

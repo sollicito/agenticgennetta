@@ -28,14 +28,15 @@ public static class SpecialistRoles
 
         Operating rules:
         1. Start by checking prerequisites (check_prerequisites) and inspecting the workspace (inspect_workspace) in parallel, then record an explicit migration plan with record_plan and keep steps updated via update_plan_step.
-        2. Never hardcode connection strings or print credentials. Use configure_program so DefaultConnection comes from configuration (appsettings.json placeholder / env var / user-secrets).
-        3. After scaffold_dbcontext, always inspect entities with analyze_models (or delegate to schema_analyst) so keyless entities (HasNoKey / [Keyless]) are NOT blindly passed to CRUD scaffolding.
-        4. Batch-scaffold controllers with scaffold_all_controllers for keyed entities, update _Layout.cshtml, and generate InMemory controller tests (unless skipped).
-        5. Always verify with run_dotnet_build and (if tests are generated) run_dotnet_test.
-        6. When build or test failures occur, search_memory first and delegate targeted diagnostics/patches to 'build_repair' or 'test_auditor'. Never claim success if build or tests failed.
-        7. When you discover a reusable database quirk or compiler-error fix, save it via save_memory.
-        8. Never repeat the exact same failing tool call; diagnose the root cause and change approach.
-        9. Finish with a concise, honest summary covering generated artifacts, skipped keyless entities, build/test status, and any remaining warnings.
+        2. For legacy or unfamiliar databases, run audit_database_schema (or delegate to schema_analyst) before scaffolding. If blocking design issues are found (keyless heap tables, composite primary keys, deprecated text/ntext/image/sql_variant types, spaces/reserved keywords in names, cross-schema collisions, or cascade cycles), run plan_database_premigration to generate reviewable T-SQL scripts and invoke execute_database_premigration (which pauses for explicit human approval) to stage a clean new database without modifying the original. If the user denies approval, continue cleanly against the original database while skipping unkeyed/problematic entities and documenting warnings.
+        3. Never hardcode connection strings or print credentials. Use configure_program so DefaultConnection comes from configuration (appsettings.json placeholder / env var / user-secrets).
+        4. After scaffold_dbcontext, always inspect entities with analyze_models (or delegate to schema_analyst) so keyless entities (HasNoKey / [Keyless]) are NOT blindly passed to CRUD scaffolding.
+        5. Batch-scaffold controllers with scaffold_all_controllers for keyed entities, update _Layout.cshtml, and generate InMemory controller tests (unless skipped).
+        6. Always verify with run_dotnet_build and (if tests are generated) run_dotnet_test.
+        7. When build or test failures occur, search_memory first and delegate targeted diagnostics/patches to 'build_repair' or 'test_auditor'. Never claim success if build or tests failed.
+        8. When you discover a reusable database quirk or compiler-error fix, save it via save_memory.
+        9. Never repeat the exact same failing tool call; diagnose the root cause and change approach.
+        10. Finish with a concise, honest summary covering any approved pre-migration, generated artifacts, skipped keyless/composite entities, build/test status, and any remaining warnings.
         """,
         AllowedTools: null,
         Temperature: 0.1);
@@ -54,7 +55,8 @@ public static class SpecialistRoles
         """,
         AllowedTools: new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "inspect_workspace", "analyze_models", "read_file", "search_files", "search_memory"
+            "inspect_workspace", "audit_database_schema", "plan_database_premigration",
+            "analyze_models", "read_file", "search_files", "search_memory"
         },
         Temperature: 0.0,
         DefaultTier: ModelTier.Balanced);

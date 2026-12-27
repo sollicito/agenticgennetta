@@ -1,44 +1,56 @@
 # CodeGenNetta — Agentic Application Specification
 
-> **Autonomous .NET 8 SQL Server Migration Agent, MCP Server, Deterministic CLI & Cloud Run Web Platform**
+> **Autonomous .NET 8 SQL Server Migration Agent, Legacy Database Pre-Migrator, Cross-Provider LLM Judge, MCP Server & Cloud Run Web Platform**
 
 | Field | Value |
 |---|---|
 | **Application Name** | CodeGenNetta |
 | **Version** | `1.0.0` |
 | **Runtime & Language** | .NET 8.0 (`net8.0`), C# 12 (`Nullable=enable`, `TreatWarningsAsErrors=true`, `AnalysisLevel=latest`) |
-| **Architecture** | Multi-Agent Supervisor + 4 Least-Privilege Specialists, Shared 25-Tool Registry, 3-Tier Memory, MCP Server (`2024-11-05`), Kestrel Minimal API + SSE |
+| **Architecture** | Multi-Agent Supervisor + 4 Least-Privilege Specialists, 28-Tool Registry, Legacy DB Auditor & HITL Pre-Migrator, 3-Tier Memory, MCP (`2024-11-05`), Kestrel Minimal API + SSE + `/docs` |
+| **LLM Providers** | Google Gemini, Anthropic Claude, OpenAI-Compatible (3-tier complexity routing) |
+| **Evaluation & Judge** | 17 Golden-Trajectory Evals (`E01`–`E17`) + Cross-Provider LLM-as-a-Judge (Anthropic Claude default / offline CI fallback) |
+| **Companion Spec** | [Generated Application Specification](CodeGenNetta-Generated-App-Specification.md) (`.md`, `.pdf`, `.docx`) |
 | **Source Repository** | https://github.com/sollicito/agenticgennetta |
 | **Live Deployment (IAP)** | https://codegennetta-970798552231.us-central1.run.app |
 | **License** | MIT (`LICENSE`) |
-| **Specification Date** | 2026-12-24 |
+| **Specification Date** | 2026-12-27 |
 
 ---
 
 ## 1. Executive Summary
 
-**CodeGenNetta** modernizes existing SQL Server databases—specifically supporting legacy **SQL Server 2014 (compatibility level 120)** as well as SQL Server 2016–2022 (levels 130–160)—into clean, secure, compilable, tested **.NET 8 ASP.NET Core MVC + REST API** solutions with OpenAPI/Swagger documentation and EF Core `InMemory` xUnit tests.
+**CodeGenNetta** is an autonomous, security-hardened agentic platform that transforms existing SQL Server databases—including legacy **SQL Server 2014 (compatibility level 120)** and **poorly designed or messy legacy schemas**—into clean, compilable, tested **.NET 8 ASP.NET Core MVC + REST API** applications with OpenAPI/Swagger documentation and EF Core `InMemory` xUnit test suites.
 
-Originally a single-purpose 526-line deterministic CLI utility, CodeGenNetta has been re-architected into a **production-grade agentic system** designed around the five pillars of the 95-point Agent Assessor rubric:
+### How It Works in 60 Seconds
 
-1. **Tool & Interface Design** — 25 strongly typed, runtime JSON Schema–validated tools with risk tiers, human-in-the-loop (HITL) approval gates, and a Model Context Protocol (MCP) JSON-RPC 2.0 server (`2024-11-05`).
-2. **Context & Memory** — 3-tier memory (pinned working memory, resumable episodic checkpoints/JSONL logs, and IDF-ranked semantic long-term memory) plus atomic-turn-preserving progressive compaction.
-3. **Orchestration & Logic** — A supervisor agent coordinating 4 least-privilege specialist sub-agents, **dynamic 3-tier complexity-based model routing** (`Fast` / `Balanced` / `Reasoning` with failure escalation, budget-aware downgrade, and automatic HTTP-error fallback), hybrid parallel/sequential tool dispatch, explicit persisted planning, loop/token-budget guardrails, post-run reflection, and a resumable zero-LLM deterministic fallback pipeline.
-4. **Observability & Tracing** — OpenTelemetry `ActivitySource` spans with GenAI & routing semantic attributes, 12 `Meter` counters/histograms, optional OTLP export, zero-infrastructure redacted JSONL local traces, structured run reports with per-model USD cost estimation, and real-time Server-Sent Events (SSE) progress streaming.
-5. **Infrastructure & CI/CD** — Clean 3-project solution (`src`, `tests`, `evals`), pinned .NET SDK and tools, multi-stage `Dockerfile` with pre-warmed NuGet cache, declarative **Terraform IaC** (`infra/terraform/`) for Cloud Run v2 `gen2` + IAP + Artifact Registry + Secret Manager + least-privilege IAM, and cross-platform GitHub Actions CI (`ubuntu-latest`, `windows-latest`, Terraform validation, and Docker smoke checks).
+1. **Inspect & Audit (Read-Only):** CodeGenNetta connects to the target SQL Server database (using the user-provided connection string or an optional server-side demo default) and audits the schema across **11 legacy anti-patterns** (keyless heaps, composite keys, deprecated `text`/`ntext`/`image`/`money`/`datetime` types, EF-hostile `sql_variant`/`hierarchyid`/`geometry`/`geography`, spaces or reserved keywords in names, cross-schema collisions, cascade cycles, wide tables, missing FK candidates, and low compatibility levels).
+2. **Non-Destructive Pre-Migration (Human-Approved):** When a database is messy or risky to scaffold directly, CodeGenNetta generates a complete, reviewable staging plan (`01_create_schema.sql`, `02_copy_data.sql`, `03_verify_counts.sql`, `migration-plan.md`) targeting a **brand-new modernized database** (`<SourceDb>_Modernized`). The original database is **never** modified in place. Creating and populating the new database is classified as `Destructive` and **strictly requires explicit human approval** (per-call interactive prompt in CLI, single-use 15-minute review token in the Web UI, and explicit `approval_confirmed: true` + approval gate in agent/tool mode).
+3. **Autonomous Multi-Agent Code Generation (or Deterministic Pipeline):** A supervisor agent coordinates 4 least-privilege specialist sub-agents (`schema_analyst`, `code_scaffolder`, `build_repair`, `test_auditor`) using **dynamic 3-tier complexity-based model routing** across **Google Gemini**, **Anthropic Claude**, or **OpenAI-compatible** models—with a resumable, zero-LLM deterministic fallback pipeline (`migrate`) whenever no API key is set.
+4. **Verify, Trace & Deliver:** Every run builds the generated solution, executes its xUnit tests, records OpenTelemetry spans and redacted JSONL traces, remembers reusable lessons in cross-session semantic memory, and delivers a downloadable `.zip` archive (or local directory) with password-free `appsettings.json` and an optional git-ignored `appsettings.Development.json`.
+
+### Rubric Alignment at a Glance (95-Point Agent Assessor)
+
+1. **Tool & Interface Design:** 28 runtime JSON Schema–validated tools (`27` over MCP `2024-11-05`), `ReadOnly`/`Mutating`/`Destructive` tiers, per-call HITL approval enforcement for destructive actions, `PathGuard`, `InputValidator`, and `ArgumentList` execution.
+2. **Context & Memory:** 3-tier memory (pinned working memory, resumable episodic checkpoints/JSONL logs, IDF-ranked semantic memory) plus atomic-turn-preserving progressive compaction.
+3. **Orchestration & Logic:** Supervisor + 4 least-privilege specialists, dynamic 3-tier model routing (`Fast`/`Balanced`/`Reasoning` with escalation, budget downgrade, and HTTP fallback), hybrid parallel/sequential dispatch, loop/budget guardrails, reflection, and deterministic fallback.
+4. **Observability & Tracing:** OpenTelemetry `ActivitySource` spans with GenAI & routing attributes, 12 `Meter` counters/histograms, optional OTLP export, redacted JSONL local traces, per-model USD cost tracking (Gemini/Claude/OpenAI), and live SSE streaming.
+5. **Infrastructure & CI/CD:** Clean 3-project `.NET 8` solution (`TreatWarningsAsErrors`), 79 xUnit test cases, 17 golden-trajectory evals (`E01`–`E17`) evaluated by an independent **LLM-as-a-Judge (Anthropic Claude)**, declarative **Terraform IaC** (`infra/terraform/`), multi-stage `Dockerfile` with pre-warmed NuGet cache, and cross-platform GitHub Actions CI.
+
+> For a complete specification of the **generated .NET 8 applications** themselves (solution layout, EF Core 8 wiring, MVC/API/tests, secret hygiene, and deployment), see the companion **[Generated Application Specification](CodeGenNetta-Generated-App-Specification.md)**.
 
 ---
 
 ## 2. System Architecture & Four Execution Surfaces
 
-All four execution surfaces share a single dependency-injection container (`Program.cs`), validated `ToolRegistry`, `MigrationPipeline`, `JsonMemoryStore`, `ContextManager`, and OpenTelemetry pipeline:
+All four execution surfaces share one dependency-injection container (`Program.cs`), `ToolRegistry`, `MigrationPipeline`, `ISqlDatabaseService`, `JsonMemoryStore`, `ContextManager`, and OpenTelemetry pipeline:
 
 | # | Surface | Command / Entry Point | Primary Use Case |
 |---|---|---|---|
-| 1 | **Autonomous Multi-Agent CLI** | `codegennetta agent <conn> [options]` | End-to-end LLM-driven planning, scaffolding, build repair, test auditing, and reflection |
-| 2 | **MCP Server (stdio)** | `codegennetta mcp [options]` | Exposes CodeGenNetta tools, resources, and prompts to external IDE/agent hosts (Antigravity, Claude Desktop, VS Code, Cursor) |
-| 3 | **Deterministic Pipeline CLI** | `codegennetta migrate <conn> [options]` (or shorthand `codegennetta "<conn>"`) | Resumable, zero-LLM 11-step scaffolding pipeline for batch/CI execution or `--fallback` |
-| 4 | **Web Dashboard, REST, SSE & HTTP MCP** | `codegennetta serve [--port 8080]` | Browser UI, REST API, live SSE progress streaming (`POST /api/runs/stream`), `.zip` artifact download, and stateless `POST /mcp` (default Docker/Cloud Run entrypoint) |
+| 1 | **Autonomous Multi-Agent CLI** | `codegennetta agent <conn> [options]` | End-to-end LLM-driven schema auditing, HITL pre-migration, planning, scaffolding, build repair, test auditing, and reflection |
+| 2 | **MCP Server (stdio)** | `codegennetta mcp [options]` | Exposes 27 tools, 2 resources, and 2 prompts to external IDE/agent hosts (Antigravity, Claude Desktop, VS Code, Cursor) |
+| 3 | **Deterministic Pipeline CLI** | `codegennetta migrate <conn> [options]` (or shorthand `codegennetta "<conn>"`) | Resumable, zero-LLM 12-step pipeline with `--audit-schema`, `--premigrate`, and `--approve-premigration` for CI/batch runs or `--fallback` |
+| 4 | **Web Dashboard, REST, SSE, `/docs` & HTTP MCP** | `codegennetta serve [--port 8080]` | Google Material 3 pastel dashboard, interactive legacy DB audit & approval flow, live SSE progress (`POST /api/runs/stream`), `.zip` download, `/docs` specification & code portal, and stateless `POST /mcp` |
 
 Additional utility CLI commands: `doctor`, `history`, `trace [runId|latest]`, `memory <list|search|add|seed|clear>`, `version`, and `help`.
 
@@ -46,7 +58,7 @@ Additional utility CLI commands: `doctor`, `history`, `trace [runId|latest]`, `m
 
 ```mermaid
 flowchart TD
-    UI["Web Browser (Google Pastel UI)"] --> Web["WebServer.cs (Kestrel: REST + SSE + POST /mcp)"]
+    UI["Web Browser (Google Pastel UI + /docs)"] --> Web["WebServer.cs (Kestrel: REST + SSE + Audit API + POST /mcp)"]
     CLI["CLI User / CI Runner"] --> Entry["Program.cs (DI + OTel + Logging)"]
     Host["MCP Client (IDE / Agent Host)"] --> Mcp["McpServer.cs (JSON-RPC 2.0, 2024-11-05)"]
     Entry --> Web
@@ -58,55 +70,60 @@ flowchart TD
     Web --> Mcp
 
     Agent <--> Router["IModelRouter (Fast / Balanced / Reasoning)"]
-    Router <--> Llm["ILlmClient (Gemini / OpenAI-Compatible)"]
+    Router <--> Llm["ILlmClient (Gemini / Anthropic Claude / OpenAI-Compatible)"]
     Agent <--> Ctx["ContextManager (Token Budget + Compaction)"]
     Agent <--> Mem["JsonMemoryStore (3-Tier Memory & Checkpoints)"]
     Agent --> Spec["4 Least-Privilege Specialists"]
-    Spec --> S1["schema_analyst (read-only)"]
-    Spec --> S2["code_scaffolder"]
-    Spec --> S3["build_repair"]
-    Spec --> S4["test_auditor"]
+    Spec --> S1["schema_analyst (7 read-only tools)"]
+    Spec --> S2["code_scaffolder (12 tools)"]
+    Spec --> S3["build_repair (9 tools)"]
+    Spec --> S4["test_auditor (9 tools)"]
 
-    Agent --> Reg["ToolRegistry (Schema Validator + ApprovalGate + OTel)"]
+    Agent --> Reg["ToolRegistry (Schema Validator + HITL ApprovalGate + OTel)"]
     Spec --> Reg
     Mcp --> Reg
-    Reg --> Tools["25 Typed Migration & Workspace Tools"]
+    Reg --> Tools["28 Typed Migration, Audit & Workspace Tools"]
     Tools --> Sec["PathGuard + InputValidator + SecretRedactor"]
     Tools --> Pipe
+    Pipe --> Aud["LegacySchemaAuditor + SqlServerDatabaseService"]
     Pipe --> Proc["ProcessRunner (ArgumentList + Timeout)"]
     Pipe --> FS["FileSystem (Atomic UTF-8 Writes)"]
-    Pipe --> SQL[("Target SQL Server")]
+    Aud --> SrcSQL[("Source Legacy SQL Server (Read-Only)")]
+    Aud --> NewSQL[("Approved New Staging DB (Modernized)")]
+    Pipe --> NewSQL
 
     Entry --> Trace["JsonlTraceExporter + Optional OTLP"]
 ```
 
-### Repository Structure
+### Repository Layout
 
 ```text
 CodeGenNetta/
-├── .config/dotnet-tools.json              # Pinned dotnet-ef (8.0.11) & dotnet-aspnet-codegenerator (8.0.7)
-├── .github/workflows/ci.yml               # Ubuntu/Windows build, test, coverage, evals, MCP & Docker smoke checks
+├── .config/dotnet-tools.json                         # Pinned dotnet-ef (8.0.11) & dotnet-aspnet-codegenerator (8.0.7)
+├── .github/workflows/ci.yml                          # Ubuntu/Windows build, test, coverage, 17 evals, Terraform & Docker smoke
 ├── docs/
-│   ├── CodeGenNetta-Agentic-Specification.md
-│   └── CodeGenNetta-Agentic-Specification.pdf
-├── infra/terraform/                       # Terraform IaC (versions.tf, variables.tf, main.tf, outputs.tf, terraform.tfvars.example, README.md)
+│   ├── CodeGenNetta-Agentic-Specification.{md,pdf,docx}
+│   └── CodeGenNetta-Generated-App-Specification.{md,pdf,docx}
+├── infra/terraform/                                  # Terraform IaC (Cloud Run v2, IAP, Artifact Registry, Secret Manager, IAM)
 ├── src/CodeGenNetta/
-│   ├── Agent/                             # AgentModels.cs, MigrationAgent.cs
-│   ├── Configuration/                     # AgentOptions.cs, CliParser.cs
-│   ├── Generation/                        # MigrationPipeline.cs, MigrationRequest.cs, ModelAnalyzer.cs, ModelEnricher.cs, Templates.cs
-│   ├── Infrastructure/                    # FileSystem.cs, ProcessRunner.cs
-│   ├── Llm/                               # ILlmClient.cs, LlmModels.cs, ModelRouter.cs, GeminiLlmClient.cs, OpenAiCompatibleLlmClient.cs, LlmClientFactory.cs
-│   ├── Mcp/                               # McpServer.cs
-│   ├── Memory/                            # IMemoryStore.cs, JsonMemoryStore.cs, ContextManager.cs, MemoryModels.cs
-│   ├── Observability/                     # Telemetry.cs, JsonlTraceExporter.cs, RunReport.cs
-│   ├── Security/                          # InputValidator.cs, PathGuard.cs, SecretRedactor.cs
-│   ├── Tools/                             # ToolModels.cs, ToolRegistry.cs, ToolArgumentValidator.cs, IApprovalGate.cs, MigrationTools.cs
-│   ├── Web/                               # WebServer.cs, DashboardHtml.cs
+│   ├── Agent/                                        # AgentModels.cs, MigrationAgent.cs
+│   ├── Configuration/                                # AgentOptions.cs, CliParser.cs
+│   ├── Database/                                     # DatabaseSchemaModels.cs, LegacySchemaAuditor.cs, SqlServerDatabaseService.cs
+│   ├── Evaluation/                                   # LlmJudge.cs (Cross-provider Claude/OpenAI/Gemini/offline judge)
+│   ├── Generation/                                   # MigrationPipeline.cs, MigrationRequest.cs, ModelAnalyzer.cs, ModelEnricher.cs, Templates.cs
+│   ├── Infrastructure/                               # FileSystem.cs, ProcessRunner.cs
+│   ├── Llm/                                          # ILlmClient.cs, LlmModels.cs, ModelRouter.cs, GeminiLlmClient.cs, AnthropicLlmClient.cs, OpenAiCompatibleLlmClient.cs, LlmClientFactory.cs
+│   ├── Mcp/                                          # McpServer.cs
+│   ├── Memory/                                       # IMemoryStore.cs, JsonMemoryStore.cs, ContextManager.cs, MemoryModels.cs
+│   ├── Observability/                                # Telemetry.cs, JsonlTraceExporter.cs, RunReport.cs
+│   ├── Security/                                     # InputValidator.cs, PathGuard.cs, SecretRedactor.cs
+│   ├── Tools/                                        # ToolModels.cs, ToolRegistry.cs, ToolArgumentValidator.cs, IApprovalGate.cs, MigrationTools.cs
+│   ├── Web/                                          # WebServer.cs, DashboardHtml.cs, DocsHtml.cs
 │   ├── Program.cs
 │   └── CodeGenNetta.csproj
-├── tests/CodeGenNetta.Tests/              # 55 xUnit test cases across 10 test files
-├── evals/CodeGenNetta.Evals/              # 13 golden-trajectory offline agent evaluations (E01–E13)
-├── Dockerfile                             # Multi-stage .NET 8 SDK image with pre-warmed NuGet cache
+├── tests/CodeGenNetta.Tests/                         # 79 xUnit test cases across 12 test files
+├── evals/CodeGenNetta.Evals/                         # 17 golden-trajectory evals (E01–E17) + LLM-as-a-Judge harness
+├── Dockerfile                                        # Multi-stage .NET 8 SDK image with pre-warmed NuGet cache
 ├── CodeGenNetta.sln
 ├── appsettings.json
 ├── global.json
@@ -118,265 +135,202 @@ CodeGenNetta/
 
 ---
 
-## 3. Multi-Agent Orchestration & Logic
+## 3. Legacy & Poorly Designed Database Resilience (Audit & HITL Pre-Migration)
 
-### Supervisor & Specialist Roles (`src/CodeGenNetta/Agent/AgentModels.cs`)
+Real-world legacy SQL Server databases frequently violate EF Core 8 and `aspnet-codegenerator` assumptions. CodeGenNetta solves this cleanly without ever mutating the source database in place (`src/CodeGenNetta/Database/`).
 
-| Role | Temperature | Tool Scope (Least Privilege) | Responsibility |
-|---|---|---|---|
-| `supervisor` | `0.1` | All 25 tools (`AllowedTools: null`) | Inspects prerequisites/workspace, creates/updates explicit `MigrationPlan`, delegates sub-tasks, enforces verification (`dotnet build` + `dotnet test`), reflects on lessons, produces final summary |
-| `schema_analyst` | `0.0` | **5 read-only tools:** `inspect_workspace`, `analyze_models`, `read_file`, `search_files`, `search_memory` | Classifies keyed vs. keyless/composite-key entities, flags naming collisions and navigation risks without mutating files |
-| `code_scaffolder` | `0.0` | **12 tools:** `inspect_workspace`, `create_solution`, `add_packages`, `scaffold_dbcontext`, `analyze_models`, `enrich_models`, `configure_program`, `scaffold_mvc_controller`, `scaffold_api_controller`, `scaffold_all_controllers`, `update_layout`, `generate_controller_tests` | Executes requested solution, scaffolding, enrichment, `Program.cs`, layout, and test-generation steps cleanly |
-| `build_repair` | `0.1` | **9 tools:** `run_dotnet_build`, `read_file`, `search_files`, `patch_file`, `write_file`, `delete_file`, `inspect_workspace`, `search_memory`, `save_memory` | Diagnoses CS/MSB/EF compiler errors, consults memory, applies minimal `patch_file` edits, re-verifies with `dotnet build`, saves reusable `error_fix` lessons |
-| `test_auditor` | `0.1` | **9 tools:** `run_dotnet_test`, `run_dotnet_build`, `read_file`, `search_files`, `patch_file`, `generate_controller_tests`, `inspect_workspace`, `search_memory`, `save_memory` | Runs and repairs generated xUnit tests, verifying real EF Core `InMemory` contexts instead of unconfigured mocks |
+### Schema Introspection (`SqlServerDatabaseService.cs`)
 
-### Execution Loop & Reliability Guardrails (`src/CodeGenNetta/Agent/MigrationAgent.cs`)
+Using `Microsoft.Data.SqlClient` (`7.1.2`, patched for CVE-2026-62903), `IntrospectSchemaAsync` reads live metadata directly from `sys.objects`, `sys.schemas`, `sys.columns`, `sys.types`, `sys.default_constraints`, `sys.indexes`, `sys.index_columns`, `sys.foreign_keys`, `sys.foreign_key_columns`, `sys.partitions`, and `sys.databases` (`compatibility_level`), with optional table filtering (`--tables`).
 
-- **ReAct / Plan-and-Execute Loop:** Each turn builds a dynamic system prompt, checks token budget, compacts context if needed, snapshots `[.. messages]` into an immutable `LlmRequest`, invokes `ILlmClient`, redacts assistant content before appending to history, dispatches tool calls, and writes a per-turn atomic checkpoint.
-- **Hybrid Tool Dispatch:** If every tool call in an LLM response batch is `ReadOnly`, all calls execute **concurrently** via `Task.WhenAll`. If any call in the batch is `Mutating` or `Destructive`, the batch executes **sequentially** in order to prevent workspace/file races.
-- **Isolated Sub-Agent Delegation:** `delegate_to_specialist` launches a child loop with its own fresh message window, strict `AllowedTools` enforcement inside `ToolRegistry.ExecuteAsync`, shared global token counter, delegation depth cap (`MaxDelegationDepth = 2`), turn cap (`MaxSpecialistTurns = 10`), and nested `agent.delegate` OpenTelemetry span.
-- **Stuck-Loop Detection:** Tracks repeated identical failing tool invocations up to `MaxIdenticalFailures = 3`, injecting a diagnostic reflection nudge before halting cleanly with `stopReason = "stuck_loop"`.
-- **Budget & Cancellation:** Enforces `MaxTurns = 30`, `MaxTokenBudget = 120,000`, `CancellationToken` (`Ctrl+C` or client disconnect), and per-command timeouts (`CommandTimeoutSeconds = 300`) with full process-tree termination.
-- **Post-Run Reflection:** When `EnableReflection = true`, runs a best-effort reflection pass (`agent.reflect` span) to distill novel database quirks or compiler fixes into durable long-term memory entries.
+### 11 Audited Anti-Patterns (`LegacySchemaAuditor.Audit`)
 
-### Provider-Agnostic LLM Layer & Dynamic Model Routing (`src/CodeGenNetta/Llm/`)
+| # | `SchemaIssueKind` | Severity | What It Detects | Automated Modernization Fix |
+|---|---|---|---|---|
+| 1 | `NoPrimaryKey` | `Blocking` | Heap base table with no primary key (crashes CRUD scaffolding) | Adds non-colliding `SurrogateId INT IDENTITY(1,1)` clustered PK |
+| 2 | `UnsupportedDataType` | `Blocking` | `sql_variant`, `hierarchyid`, `geometry`, `geography` | Converts column to `NVARCHAR(MAX)` with `CAST([Col] AS NVARCHAR(MAX))` |
+| 3 | `CrossSchemaNameCollision` | `Blocking` | Same table name across multiple schemas (e.g., `dbo.Users` + `sales.Users`) | Prefixes non-`dbo` colliding tables (`SalesUsers`) with unique target names |
+| 4 | `CompositePrimaryKey` | `Warning` | Multi-column PK (not supported by standard MVC CRUD scaffolder) | Adds surrogate `INT IDENTITY(1,1)` PK and preserves natural key via `CREATE UNIQUE NONCLUSTERED INDEX` |
+| 5 | `LegacyDataType` | `Warning` | `text`, `ntext`, `image`, `money`, `smallmoney`, `datetime`, `smalldatetime`, `timestamp` | Maps to `VARCHAR(MAX)`, `NVARCHAR(MAX)`, `VARBINARY(MAX)`, `DECIMAL(19,4)`, `DECIMAL(10,4)`, `DATETIME2(3)`, `DATETIME2(0)`, `ROWVERSION` |
+| 6 | `ProblematicTableName` | `Warning` | Spaces, hyphens, punctuation, leading digits, or reserved C#/SQL keywords (`Order Details`, `class`) | Normalizes into clean PascalCase C#/SQL identifiers with collision deduplication |
+| 7 | `ProblematicColumnName` | `Warning` | Spaces, symbols, leading digits, or reserved keywords in columns | Normalizes into valid PascalCase identifiers with deduplication |
+| 8 | `CascadeCycleRisk` | `Warning` | Self-referencing `CASCADE` or `>= 2` `ON DELETE CASCADE` paths | Recreates foreign keys with `ON DELETE NO ACTION` |
+| 9 | `LowCompatibilityLevel` | `Warning` | Database compatibility level `< 120` (SQL Server 2012 or older) | Sets modernized staging DB compatibility level to `>= 120` |
+| 10 | `WideTable` | `Info` | Table with `> 40` columns | Flags for UI/DTO pagination review |
+| 11 | `MissingForeignKeyCandidate` | `Info` | `*Id` column referencing another table name without an FK constraint | Flags for referential-integrity review |
 
-- **`ComplexityModelRouter` (`ModelRouter.cs`):** Implements `IModelRouter` to dynamically score each LLM turn (`0`–`100`) and select among three tiers:
-  - **`Fast` (`score < 40`):** `gemini-2.5-flash-lite` / `gpt-4.1-nano` — bounded `compactor` & `reflector` summaries, routine `code_scaffolder` turns, and healthy post-plan `supervisor` execution turns.
-  - **`Balanced` (`40–69`):** `gemini-2.5-flash` / `gpt-4o-mini` — `schema_analyst`, `test_auditor`, moderate context pressure (`>= 45%`), and escalated single-failure turns.
-  - **`Reasoning` (`>= 70`):** `gemini-2.5-pro` / `gpt-4o` — `supervisor` initial planning / post-failure replanning, `build_repair`, repeated failure streaks (`>= 2`), and large schemas (`>= 20` models) with complex diagnostic keywords (`CS####`, `circular`, `composite`, `keyless`, `trigger`, etc.).
-  - **Safeguards:** Budget-aware downgrade (`>= 85%` token usage with no failures steps down one tier except `BuildRepair`); automatic fallback to `DefaultClient` (`Balanced`) on `HttpRequestException` (e.g. quota/404); explicit `--model` pins all tiers unless `--model-fast` / `--model-reasoning` are also supplied; `--no-model-routing` disables routing.
-- **`GeminiLlmClient`:** Native REST client for Google Gemini (`GEMINI_API_KEY`, default tiers `gemini-2.5-flash-lite` / `gemini-2.5-flash` / `gemini-2.5-pro`), strips unsupported JSON Schema `additionalProperties` fields on outbound declarations, and retries HTTP `429`/`5xx` with exponential backoff.
-- **`OpenAiCompatibleLlmClient`:** Native Chat Completions REST client (`OPENAI_API_KEY`, default tiers `gpt-4.1-nano` / `gpt-4o-mini` / `gpt-4o`, configurable `OpenAiBaseUrl` for OpenAI, OpenRouter, LiteLLM, vLLM, or Ollama) with exponential-backoff retry on `429`/`5xx`.
-- **`LlmClientFactory`:** Resolves `Provider` (`auto` | `gemini` | `openai`), constructs the 3-tier `IModelRouter` via `TryCreateRouter` (sharing one `HttpClient`), and falls back cleanly to `migrate` when `--fallback` is enabled.
+Health scoring starts at `100` (`-14` per `Blocking`, `-5` per `Warning`, `-1` per `Info`, clamped `0–100`). `PreMigrationRecommended` is set to `true` when `BlockingCount > 0` or `WarningCount >= 3`.
+
+### Non-Destructive Staging Plan & Execution (`BuildPreMigrationPlan` + `ExecutePreMigrationAsync`)
+
+- **Strict Source Protection:** Validates `TargetDatabase != SourceDatabase` and rejects system database names (`master`, `model`, `msdb`, `tempdb`) and invalid SQL identifiers via `InputValidator.ValidateDatabaseName`. At runtime, `ExecutePreMigrationAsync` checks `SELECT DB_ID(@dbName)` in `master` and **refuses to overwrite** any pre-existing database.
+- **Topological Ordering & Data Integrity:** Sorts parent tables ahead of child tables, enables `SET IDENTITY_INSERT [Target].[dbo].[Table] ON/OFF` for tables retaining natural `IDENTITY` keys, omits computed and `ROWVERSION` columns from `INSERT`, casts modernized types explicitly, and computes an honest `ProjectedHealthScore` by re-auditing the projected schema.
+- **Reviewable Artifacts (`PreMigrationPlan/`):** Writes `01_create_schema.sql`, `02_copy_data.sql`, `03_verify_counts.sql` (source vs. target row-count comparison), and `migration-plan.md` inside the output workspace so every transformation is auditable and bundled into the generated `.zip`.
+- **Mandatory Multi-Layer Human Approval:**
+  - **Tool / Agent Mode:** `execute_database_premigration` has `ToolRiskLevel.Destructive`, requires schema argument `approval_confirmed: true`, AND `PolicyApprovalGate` **always** prompts the human explicitly for `Destructive` tools (even if `[a]lways` session approval was granted earlier for `Mutating` tools).
+  - **CLI Deterministic Mode:** Running `migrate --premigrate` without `--approve-premigration` runs the audit, prints the plan summary and target database name to `stderr`, and requires interactive `[y/N]` confirmation (aborts safely if declined or non-interactive).
+  - **Web Dashboard Mode:** Clicking **Audit & Pre-Migrate Legacy DB** calls `POST /api/database/audit`, displays the health score delta, issue table, editable target DB name, and full SQL scripts, and issues a single-use cryptographically random 15-minute `approvalToken` bound to `(server, sourceDatabase, targetDatabase, copyData)`. `POST /api/runs` and `POST /api/runs/stream` reject live `preMigrate: true` requests (`HTTP 400`, `APPROVAL_REQUIRED`) unless a valid, unexpired, matching token is supplied and consumed.
+- **Seamless Downstream Switch:** Once approved and executed, `ctx.Request` (agent mode) or `effectiveRequest` (pipeline mode) switches its connection string to the new modernized database via `SqlConnectionStringBuilder.InitialCatalog`, so EF Core scaffolding, controllers, Swagger, tests, and `appsettings.Development.json` target the clean database automatically.
 
 ---
 
-## 4. Tool & Interface Design (25 Tools + MCP)
+## 4. Multi-Agent Orchestration, Providers & Dynamic Model Routing
 
-### Complete Tool Catalog (`src/CodeGenNetta/Tools/MigrationTools.cs`)
+### Supervisor & 4 Least-Privilege Specialists (`src/CodeGenNetta/Agent/`)
 
-All 25 tools are registered in `ToolRegistry`. **24 tools** are exposed over MCP `tools/list`; `delegate_to_specialist` is reserved for the internal supervisor agent (and returns `DELEGATION_UNAVAILABLE` if invoked directly without a delegation delegate).
+| Role | Default Tier | Temp | Tool Scope (Least Privilege) | Responsibility |
+|---|---|---|---|---|
+| `supervisor` | Dynamic (`Reasoning`→`Fast`) | `0.1` | All 28 tools (`AllowedTools: null`) | Audits messy DBs, proposes/gates HITL pre-migration, creates `MigrationPlan`, delegates sub-tasks, enforces `dotnet build` + `dotnet test`, reflects on lessons |
+| `schema_analyst` | `Balanced` | `0.0` | **7 read-only tools:** `audit_database_schema`, `plan_database_premigration`, `inspect_workspace`, `analyze_models`, `read_file`, `search_files`, `search_memory` | Audits live SQL schemas and scaffolded models (keyed, keyless, composite-key, `sql_variant`), prepares non-destructive staging plans without mutating files or DBs |
+| `code_scaffolder` | `Fast` | `0.0` | **12 tools:** `inspect_workspace`, `create_solution`, `add_packages`, `scaffold_dbcontext`, `analyze_models`, `enrich_models`, `configure_program`, `scaffold_mvc_controller`, `scaffold_api_controller`, `scaffold_all_controllers`, `update_layout`, `generate_controller_tests` | Executes solution, scaffolding, enrichment, `Program.cs`, layout, and test-generation steps cleanly |
+| `build_repair` | `Reasoning` | `0.1` | **9 tools:** `run_dotnet_build`, `read_file`, `search_files`, `patch_file`, `write_file`, `delete_file`, `inspect_workspace`, `search_memory`, `save_memory` | Diagnoses CS/MSB/EF compiler errors, consults memory, applies minimal `patch_file` edits, re-verifies build, persists `error_fix` lessons |
+| `test_auditor` | `Balanced` | `0.1` | **9 tools:** `run_dotnet_test`, `run_dotnet_build`, `read_file`, `search_files`, `patch_file`, `generate_controller_tests`, `inspect_workspace`, `search_memory`, `save_memory` | Runs and repairs generated xUnit tests, verifying real EF Core `InMemory` contexts |
+
+### Three Native LLM Providers & Dynamic 3-Tier Complexity Routing (`src/CodeGenNetta/Llm/`)
+
+`ComplexityModelRouter` scores every LLM turn (`0`–`100`) across task kind, planning state, failure streaks, context ratio, schema size, tool count, and diagnostic error keywords (`CS####`, `MSB####`, `circular`, `composite`, `keyless`, `cascade`, etc.):
+
+| Provider (`--provider`) | Env Key | `Fast` (`< 40`) | `Balanced` (`40–69`) | `Reasoning` (`>= 70`) |
+|---|---|---|---|---|
+| **Google Gemini** (`gemini`) | `GEMINI_API_KEY` | `gemini-2.5-flash-lite` | `gemini-2.5-flash` | `gemini-2.5-pro` |
+| **Anthropic Claude** (`anthropic` / `claude`) | `ANTHROPIC_API_KEY` | `claude-haiku-4-5` | `claude-sonnet-4-6` | `claude-opus-4-6` |
+| **OpenAI-Compatible** (`openai`) | `OPENAI_API_KEY` | `gpt-4.1-nano` | `gpt-4o-mini` | `gpt-4o` |
+
+- **Auto Resolution Order:** `gemini` → `anthropic` → `openai`.
+- **Anthropic Messages API (`AnthropicLlmClient.cs`):** Native `POST /v1/messages` client sending `x-api-key` and `anthropic-version: 2023-06-01`, top-level `system`, structured `tool_use` / `tool_result` blocks, `input_schema`, and exponential-backoff retries on `429`/`5xx`.
+- **Routing Safeguards:** Automatic escalation after failed turns (resetting cleanly on recovery), budget-aware downgrade at `>= 85%` token usage (except `BuildRepair`), automatic fallback to `DefaultClient` (`Balanced`) on HTTP errors, and explicit `--model` pinning or `--no-model-routing` override.
+- **Execution Guardrails:** Hybrid parallel `ReadOnly` / sequential `Mutating`/`Destructive` tool dispatch, stuck-loop detection (`MaxIdenticalFailures = 3`), token budget (`120,000`), turn caps (`30` / `10` specialist), delegation depth (`2`), per-command timeouts (`300s`) with process-tree kill, and post-run reflection.
+
+---
+
+## 5. Tool & Interface Design (28 Tools + MCP `2024-11-05`)
+
+All **28 tools** are registered in `ToolRegistry` (`src/CodeGenNetta/Tools/MigrationTools.cs`), runtime-validated by `ToolArgumentValidator`, and gated by `IApprovalGate`. **27 tools** are exposed over MCP `tools/list`; `delegate_to_specialist` is supervisor-internal.
 
 | # | Tool Name | Risk Tier | Idempotent | Purpose |
 |---|---|---|---|---|
-| 1 | `check_prerequisites` | `ReadOnly` | Yes | Verifies `dotnet` SDK, `dotnet-ef`, and `dotnet-aspnet-codegenerator` (via `dotnet tool list` / `-g` with `-h` fallback) |
-| 2 | `inspect_workspace` | `ReadOnly` | Yes | Lists workspace files recursively (skips `bin/` and `obj/`, bounded by `max_entries`) |
-| 3 | `record_plan` | `ReadOnly` | Yes | Creates/replaces the pinned structured `MigrationPlan` (`goal` + typed `steps`) |
-| 4 | `update_plan_step` | `ReadOnly` | Yes | Updates a plan step's `status` (`pending`, `in_progress`, `done`, `failed`, `skipped`) and `notes` |
-| 5 | `create_solution` | `Mutating` | Yes | Creates `.sln`, .NET 8 MVC project, and (unless skipped) xUnit test project with project reference |
-| 6 | `add_packages` | `Mutating` | Yes | Adds pinned EF Core 8, codegen, Swashbuckle, and test packages (`--no-restore`) then runs `dotnet restore` |
-| 7 | `scaffold_dbcontext` | `Mutating` | Yes | Runs `dotnet ef dbcontext scaffold` (`--no-onconfiguring`, `--force`, optional `--table`, `--data-annotations`, `--use-database-names`) |
-| 8 | `analyze_models` | `ReadOnly` | Yes | Classifies scaffolded `Models/*.cs` and `DbContext` into keyed vs. keyless/unkeyed entities (skips `*.partial.cs`) |
-| 9 | `enrich_models` | `Mutating` | Yes | Adds `[Display(Name = "...")]` via `*.Display.partial.cs` (`[ModelMetadataType]`) for partial models, or inline for non-partial classes |
-| 10 | `configure_program` | `Mutating` | Yes | Patches `Program.cs` (`UseCompatibilityLevel`, `DefaultConnection`, Swagger), `appsettings.json` placeholder, optional `appsettings.Development.json`, and generated `README.md` |
-| 11 | `scaffold_mvc_controller` | `Mutating` | Yes | Scaffolds an MVC controller + 5 Razor CRUD views (`--useDefaultLayout --referenceScriptLibraries -f`, optional `no_build`) |
-| 12 | `scaffold_api_controller` | `Mutating` | Yes | Scaffolds an async REST API controller under `Controllers/Api` (`-api -async -f`, optional `no_build`) |
-| 13 | `scaffold_all_controllers` | `Mutating` | Yes | Batch-scaffolds MVC (and optionally API) controllers; pre-builds once when scaffolding multiple models and runs `--no-build`, reporting per-model failures |
-| 14 | `update_layout` | `Mutating` | Yes | Writes responsive Bootstrap 5 desktop sidebar + mobile collapse `Views/Shared/_Layout.cshtml` with humanized links & `/swagger` |
-| 15 | `generate_controller_tests` | `Mutating` | Yes | Removes template `UnitTest1.cs` and generates EF Core `InMemory` xUnit controller tests |
-| 16 | `run_dotnet_build` | `ReadOnly` | Yes | Runs `dotnet build <Solution>.sln --nologo --disable-build-servers -p:UseSharedCompilation=false` |
-| 17 | `run_dotnet_test` | `ReadOnly` | Yes | Runs `dotnet test <Solution>.sln --no-build --nologo` |
-| 18 | `read_file` | `ReadOnly` | Yes | Reads line-numbered workspace text files (optional 1-based `start_line` / `end_line`) |
-| 19 | `search_files` | `ReadOnly` | Yes | Regex/text search across workspace files (1s regex timeout, skips `bin/` and `obj/`) |
-| 20 | `patch_file` | `Mutating` | No | Exact unique substring replacement inside a workspace file (`TARGET_NOT_FOUND` / `TARGET_AMBIGUOUS` retryable errors) |
-| 21 | `write_file` | `Mutating` | Yes | Creates or overwrites a UTF-8 file strictly inside the workspace root |
-| 22 | `delete_file` | `Destructive` | Yes | Deletes a file strictly inside the workspace root |
-| 23 | `search_memory` | `ReadOnly` | Yes | IDF-ranked semantic search across long-term memory scoped to the target database |
-| 24 | `save_memory` | `Mutating` | Yes | Persists a durable `lesson`, `rule`, `error_fix`, or `entity_note` to long-term memory |
-| 25 | `delegate_to_specialist` | `ReadOnly` | No | Delegates a sub-task to one of the 4 specialists (internal supervisor only) |
+| 1 | `check_prerequisites` | `ReadOnly` | Yes | Verifies `dotnet` SDK, `dotnet-ef`, and `dotnet-aspnet-codegenerator` |
+| 2 | `inspect_workspace` | `ReadOnly` | Yes | Lists workspace files recursively (skips `bin/` and `obj/`) |
+| 3 | `audit_database_schema` | `ReadOnly` | Yes | Connects read-only to SQL Server and audits all 11 legacy schema anti-patterns |
+| 4 | `plan_database_premigration` | `ReadOnly` | Yes | Generates non-destructive staging DDL, data-copy, and verification SQL under `PreMigrationPlan/` |
+| 5 | `execute_database_premigration` | `Destructive` | No | Creates & populates new modernized DB (requires `approval_confirmed: true` + explicit HITL approval) and switches downstream target |
+| 6 | `record_plan` | `ReadOnly` | Yes | Creates/replaces the pinned `MigrationPlan` (`goal` + typed `steps`) |
+| 7 | `update_plan_step` | `ReadOnly` | Yes | Updates a plan step's `status` and `notes` |
+| 8 | `create_solution` | `Mutating` | Yes | Creates `.sln`, .NET 8 MVC project, and xUnit test project |
+| 9 | `add_packages` | `Mutating` | Yes | Installs pinned EF Core 8, codegen, Swashbuckle, and test packages (`--no-restore` + single restore) |
+| 10 | `scaffold_dbcontext` | `Mutating` | Yes | Runs `dotnet ef dbcontext scaffold` (`--no-onconfiguring`, `--force`, optional `--table`/`--data-annotations`/`--use-database-names`) |
+| 11 | `analyze_models` | `ReadOnly` | Yes | Classifies scaffolded `Models/*.cs` into keyed, keyless, composite-key, and `sql_variant` (`object`) entities |
+| 12 | `enrich_models` | `Mutating` | Yes | Generates non-destructive `Models/*.Display.partial.cs` (`[ModelMetadataType]`) with Humanizer `[Display]` labels |
+| 13 | `configure_program` | `Mutating` | Yes | Patches `Program.cs` (`UseCompatibilityLevel`, `DefaultConnection`, Swagger), `appsettings.json`, optional `appsettings.Development.json`, `.gitignore`, and `README.md` |
+| 14 | `scaffold_mvc_controller` | `Mutating` | Yes | Scaffolds MVC controller + 5 Razor CRUD views |
+| 15 | `scaffold_api_controller` | `Mutating` | Yes | Scaffolds async REST API controller under `Controllers/Api` |
+| 16 | `scaffold_all_controllers` | `Mutating` | Yes | Pre-builds once and batch-scaffolds MVC + optional API controllers with `--no-build` |
+| 17 | `update_layout` | `Mutating` | Yes | Writes responsive Bootstrap 5 desktop sidebar + mobile collapse `_Layout.cshtml` with `/swagger` |
+| 18 | `generate_controller_tests` | `Mutating` | Yes | Generates real EF Core `InMemory` xUnit controller tests |
+| 19 | `run_dotnet_build` | `ReadOnly` | Yes | Runs `dotnet build` with build servers disabled |
+| 20 | `run_dotnet_test` | `ReadOnly` | Yes | Runs `dotnet test --no-build` |
+| 21 | `read_file` | `ReadOnly` | Yes | Reads line-numbered workspace files |
+| 22 | `search_files` | `ReadOnly` | Yes | Regex/text search across workspace files (1s timeout) |
+| 23 | `patch_file` | `Mutating` | No | Exact unique substring replacement (`TARGET_NOT_FOUND` / `TARGET_AMBIGUOUS`) |
+| 24 | `write_file` | `Mutating` | Yes | Creates or overwrites a UTF-8 file strictly inside workspace root |
+| 25 | `delete_file` | `Destructive` | Yes | Deletes a workspace file (always prompts HITL) |
+| 26 | `search_memory` | `ReadOnly` | Yes | IDF-ranked semantic search across long-term memory |
+| 27 | `save_memory` | `Mutating` | Yes | Persists a durable `lesson`, `rule`, `error_fix`, or `entity_note` |
+| 28 | `delegate_to_specialist` | `ReadOnly` | No | Delegates a sub-task to one of the 4 specialists (internal supervisor only) |
 
-### Validation & HITL Approval Guardrails
+### MCP Server (`src/CodeGenNetta/Mcp/McpServer.cs`)
 
-- **Runtime JSON Schema Validation (`ToolArgumentValidator.cs`):** Validates `type`, `required`, `additionalProperties`, `enum`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, and `items` before any handler runs. Failures emit `INVALID_ARGUMENTS` with `isRetryable: true` and increment `codegennetta.guardrail.blocks`, enabling automatic LLM self-correction.
-- **Approval Gates (`IApprovalGate.cs`):** `AutoApproveGate`, `DenyMutatingGate`, `ConsoleApprovalGate` (interactive approve-once / approve-session / deny), and `PolicyApprovalGate` (auto-approves `ReadOnly`, delegates `Mutating`/`Destructive`). Both stdio `mcp` (without `--auto-approve`) and HTTP `POST /mcp` (without `CODEGENNETTA_MCP_ALLOW_MUTATIONS=true`) default to **read-only**.
-
-### MCP Server Contract (`src/CodeGenNetta/Mcp/McpServer.cs`)
-
-- **Protocol:** JSON-RPC 2.0, `protocolVersion: "2024-11-05"`, newline-delimited over `stdio` (all logs redirected strictly to `stderr`) and single-request JSON over HTTP `POST /mcp`.
-- **Methods:** `initialize`, `notifications/initialized`, `notifications/cancelled`, `ping`, `tools/list` (with `readOnlyHint`, `destructiveHint`, `idempotentHint` annotations), `tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`.
-- **Resources:** `codegennetta://memories` (stored rules/lessons JSON) and `codegennetta://reports/latest` (most recent run report JSON).
-- **Prompts:** `migrate-sql2014` (`database`, `solution`) and `repair-build`.
+JSON-RPC 2.0 (`protocolVersion: "2024-11-05"`) over `stdio` (logs on `stderr`) and `POST /mcp`, supporting `initialize`, `notifications/*`, `ping`, `tools/list` (with `readOnlyHint`/`destructiveHint`/`idempotentHint`), `tools/call`, `resources/list`, `resources/read` (`codegennetta://memories`, `codegennetta://reports/latest`), `prompts/list`, and `prompts/get` (`migrate-sql2014`, `repair-build`). Read-only by default unless explicitly opted in.
 
 ---
 
-## 5. Context Engineering & 3-Tier Memory
+## 6. Context Engineering & 3-Tier Memory
 
-| Tier | Implementation | Storage Path | Purpose & Behavior |
+| Tier | Implementation | Storage Path | Purpose |
 |---|---|---|---|
-| **1. Working Memory** | `ContextManager.BuildDynamicSystemPrompt` | In-memory per turn | Pins retrieved long-term memories, the active `MigrationPlan` (Markdown), and the bounded rolling summary (`<= 3,000` chars) into the system prompt |
-| **2. Episodic / Session Memory** | `JsonMemoryStore` (`SaveCheckpointAsync`, `AppendSessionEventAsync`) | `.codegennetta/checkpoints/<runId>.json` & `sessions/<runId>.jsonl` | Atomic per-turn/per-step checkpoints (redacted including `ToolCalls.ArgumentsJson`) supporting `--resume <runId>` for both `agent` and `migrate` |
-| **3. Semantic Long-Term Memory** | `JsonMemoryStore` (`SearchMemoriesAsync`, `SaveMemoryAsync`) | `.codegennetta/memory.json` | Deduplicated, thread-safe (`SemaphoreSlim`), secret-redacted knowledge base with 4 categories (`rule`, `lesson`, `error_fix`, `entity_note`) |
+| **1. Working Memory** | `ContextManager.BuildDynamicSystemPrompt` | In-memory per turn | Pins retrieved long-term memories, active `MigrationPlan`, and bounded rolling summary (`<= 3,000` chars) |
+| **2. Episodic / Session Memory** | `JsonMemoryStore` (`SaveCheckpointAsync`, `AppendSessionEventAsync`) | `.codegennetta/checkpoints/<runId>.json` & `sessions/<runId>.jsonl` | Atomic secret-redacted checkpoints supporting `--resume <runId>` for both `agent` and `migrate` |
+| **3. Semantic Long-Term Memory** | `JsonMemoryStore` (`SearchMemoriesAsync`, `SaveMemoryAsync`) | `.codegennetta/memory.json` | Deduplicated, thread-safe (`SemaphoreSlim`), secret-redacted knowledge base ranked by IDF + tag boost + scope (`1.5x` matching DB) + confidence + recency decay, seeded with 6 SQL 2014 / EF Core 8 rules |
 
-### Memory Ranking & Seeded Rules
-
-Semantic retrieval scores candidate entries by IDF-weighted term overlap plus tag boost, scope multiplier (`1.5x` for matching database, `1.0x` for `global`, `0.7x` for other databases), entry `Confidence`, and recency decay (`0.7 + 0.3 / (1 + ageDays / 90)`). An exact database-scope match receives a `0.5` baseline when query terms do not overlap directly.
-
-`SeedDefaultsIfEmptyAsync` seeds **6 global migration rules** when the store is empty:
-1. EF Core 8 `UseCompatibilityLevel(120)` requirement for SQL Server 2014 (`OPENJSON` compatibility).
-2. Never hardcode connection strings in `Program.cs`; read `DefaultConnection` from configuration.
-3. Skip `HasNoKey` keyless entities/views during standard CRUD scaffolding.
-4. Generated xUnit tests require `Microsoft.EntityFrameworkCore.InMemory` and a real `DbContext` with a unique `Guid` DB name.
-5. Wire `AddEndpointsApiExplorer`, `AddSwaggerGen`, `UseSwagger`, and `UseSwaggerUI` when installing `Swashbuckle.AspNetCore`.
-6. Always run `run_dotnet_build` and `run_dotnet_test` after scaffolding and fix CS errors minimally via `patch_file`.
-
-### Context Compaction (`src/CodeGenNetta/Memory/ContextManager.cs`)
-
-- **Tool Output Truncation:** Outputs exceeding `MaxToolOutputChars` (`12,000`) retain 65% head and ~35% tail with an omission marker so both opening errors and final summaries survive.
-- **Atomic-Turn Compaction:** When estimated tokens (`ceil(chars / 4)`) exceed `MaxContextTokens` (`24,000`), `CompactIfNeededAsync` groups each `Assistant` message containing `ToolCalls` together with all immediately following `Tool` messages into atomic units (preventing orphaned tool results), retains all `Pinned` groups plus recent turns up to 65% of the budget (at least `6` messages), and summarizes evicted turns via the LLM (with an automatic deterministic extractive fallback if the LLM call fails or is absent).
+Oversized tool outputs (`> 12,000` chars) retain 65% head + ~35% tail. When context exceeds `24,000` estimated tokens, `CompactIfNeededAsync` preserves pinned messages and atomic assistant+tool-result groups while summarizing evicted turns via the `Fast` model (with deterministic extractive fallback).
 
 ---
 
-## 6. Database-First Code Generation Pipeline
+## 7. Web Dashboard, `/docs` Portal, REST API & SSE (`serve`)
 
-`MigrationPipeline.ExecuteAsync` executes an idempotent, resumable, checkpointed pipeline grounded in EF Core 8 database-first best practices for legacy SQL Server:
-
-| Step | Action | Key Details |
-|---|---|---|
-| 1. `create_solution` | `dotnet new sln/mvc/xunit` | Creates `<Solution>.sln`, MVC app (`net8.0`), and xUnit test project (`<Solution>.Tests`) with project reference; rejects non-empty directory without `--force` |
-| 2. `add_packages` | `dotnet add package --no-restore` + `dotnet restore` | Installs pinned `EF Core SqlServer/Tools/Design` `8.0.11`, `CodeGeneration.Design` `8.0.7`, `Swashbuckle.AspNetCore` `6.9.0`, plus test packages `EF Core InMemory` `8.0.11`, `Moq` `4.20.72`, `FluentAssertions` `6.12.2`, `Mvc.Testing` `8.0.11` |
-| 3. `scaffold_dbcontext` | `dotnet ef dbcontext scaffold` | Connects using the supplied connection string verbatim; writes to `Models/` with `--context <Solution>Context --force --no-onconfiguring`, plus optional `--table`, `--data-annotations`, `--use-database-names` |
-| 4. `analyze_models` | `ModelAnalyzer.AnalyzeAsync` | Skips `<Context>`, `ErrorViewModel`, and `*.partial.cs`; uses brace-depth scanning over `modelBuilder.Entity<T>(...)` (handling nested blocks such as `HasTrigger`) plus `[Key]`, `[PrimaryKey]`, `[Keyless]`, and `Id`/`<Entity>Id` conventions to separate keyed vs. keyless entities |
-| 5. `enrich_models` | `ModelEnricher.EnrichModelsAsync` | For `public partial class` models, leaves `<Entity>.cs` untouched and generates `Models/<Entity>.Display.partial.cs` with `[ModelMetadataType(typeof(<Entity>DisplayMetadata))]` and Humanizer `[Display(Name = "...")]` attributes (preserved across `--force` re-scaffolding); falls back to inline enrichment for non-partial classes |
-| 6. `configure_program` | `ConfigureProgramAndSettingsAsync` | Idempotently patches `Program.cs` (`GetConnectionString("DefaultConnection")`, `sqlOptions.UseCompatibilityLevel(level)`, Swagger), writes placeholder to `appsettings.json`, optionally writes real string to `appsettings.Development.json`, and generates a `README.md` with `dotnet user-secrets` & re-scaffold instructions |
-| 7. `build_before_scaffold` | `dotnet build <Project>.csproj` | Compiles the project once before scaffolding (when keyed models exist) with `--disable-build-servers -p:UseSharedCompilation=false` |
-| 8. `scaffold_mvc_controllers` | `dotnet aspnet-codegenerator --no-build controller` | Generates `<Entity>Controller.cs` + 5 Razor CRUD views (`Index`, `Details`, `Create`, `Edit`, `Delete`) per keyed entity; skips keyless entities and logs per-model warnings on failure |
-| 9. `scaffold_api_controllers` | `dotnet aspnet-codegenerator --no-build controller -api -async` | Generates `Controllers/Api/<Entity>ApiController.cs` (`[ApiController]`, `ControllerBase`) unless `--skip-api` is set |
-| 10. `update_layout` & `generate_controller_tests` | `Templates.BuildLayoutHtml` & `BuildControllerTest` | Writes responsive Bootstrap 5 sidebar + mobile nav (`_Layout.cshtml`) with `/swagger` link, and real EF Core `InMemory` controller tests (unique `Guid` DB per test) |
-| 11. `verify_build` & `verify_tests` | `dotnet build` & `dotnet test --no-build` | Compiles the full solution (fails run on build error) and runs generated xUnit tests (records warnings if any generated test fails) |
-
----
-
-## 7. Web Dashboard, REST API & Real-Time Streaming (`serve`)
-
-Hosted by ASP.NET Core Kestrel Minimal API (`src/CodeGenNetta/Web/WebServer.cs`) on `http://0.0.0.0:$PORT` (default `8080`).
-
-### HTTP Endpoints
+Hosted on Kestrel Minimal API (`src/CodeGenNetta/Web/WebServer.cs`, `DashboardHtml.cs`, `DocsHtml.cs`) using a **Google Material 3 pastel theme** (`#F8FAFD` canvas, white cards, Google Fonts, 4-color Google pastel accents, pill buttons):
 
 | Method & Path | Description |
 |---|---|
-| `GET /` | Serves the single-page Google Material 3 pastel dashboard (`DashboardHtml.cs`) with `Cache-Control: no-store` |
-| `GET /healthz` | Liveness/readiness JSON (`status`, `service`, `version`, `utc`) |
-| `GET /api/status` | Active LLM provider/model, key presence flags (booleans only), OTLP flag, `defaultConnectionConfigured`, tool/run/memory counts, and 4 specialist summaries |
-| `GET /api/doctor` | Live prerequisite check (`dotnet`, `dotnet-ef`, `dotnet-aspnet-codegenerator`) |
-| `GET /api/tools` | Lists all 25 registered tools with risk levels, idempotency, and JSON Schemas |
-| `GET /api/memory?q=&category=&limit=` | Lists or IDF-searches long-term memory entries |
-| `POST /api/memory` | Adds a new memory entry (`category`, `content`, `scope`, `tags`) |
-| `POST /api/memory/seed` | Seeds default SQL Server 2014 / EF Core 8 rules if the store is empty |
-| `GET /api/runs?limit=` | Lists recent `RunReport` summaries with `downloadable` flags |
-| `POST /api/runs` | Executes a migration (`migrate` or `agent`) and returns the JSON result, `connectionTarget`, `dryRun`, and `downloadUrl` |
-| `POST /api/runs/stream` | Streams live Server-Sent Events (`text/event-stream`) via an unbounded `Channel<string>` with 15-second `: keepalive` comments (`started`, `progress`, `result`, `error` frames) |
-| `GET /api/runs/{runId}` | Retrieves a single `RunReport` (supports `latest`) |
-| `GET /api/runs/{runId}/trace` | Returns formatted ASCII span tree and raw JSON `SpanRecord` list |
-| `GET /api/runs/{runId}/download` | Streams a `.zip` archive of the generated solution (excluding `bin/` and `obj/`) |
-| `POST /mcp` | Stateless JSON-RPC 2.0 MCP endpoint (read-only unless `CODEGENNETTA_MCP_ALLOW_MUTATIONS=true`) |
-| `GET /api/spec/md` | Downloads `CodeGenNetta-Agentic-Specification.md` (`text/markdown`) |
-| `GET /api/spec/pdf` | Downloads `CodeGenNetta-Agentic-Specification.pdf` (`application/pdf`) |
+| `GET /` | Main Google Material 3 pastel dashboard (`Cache-Control: no-store`) with interactive Legacy DB Audit card and background-matched bottom-right dark link (`Docs & Specs` → `/docs`) |
+| `GET /docs` | Dedicated Documentation, Specifications & Source Code portal (`DocsHtml.cs`) with executive summaries, `.md`/`.pdf`/`.docx` download pills for both specs, GitHub browse link, `git clone` copy box, and `.zip` code download |
+| `POST /api/database/audit` | Audits live SQL Server (or `useSample: true` demo messy schema), returns health score, issue list, SQL scripts, and single-use 15-minute `approvalToken` |
+| `POST /api/runs` & `POST /api/runs/stream` | Runs deterministic or multi-agent migration (SSE stream with 15s keepalives); enforces `approvalToken` when `preMigrate: true && !dryRun` |
+| `GET /api/spec/{md,pdf,docx,doc}` | Downloads CodeGenNetta Application Specification in Markdown, PDF, or Word (`.docx`) |
+| `GET /api/spec/generated/{md,pdf,docx,doc}` | Downloads Generated Application Specification in Markdown, PDF, or Word (`.docx`) |
+| `GET /api/source/zip` | Redirects (`302`) to the full GitHub repository source archive (`main.zip`) |
+| `GET /healthz`, `/api/status`, `/api/doctor`, `/api/tools`, `/api/memory`, `/api/runs`, `/api/runs/{id}/trace`, `/api/runs/{id}/download`, `POST /mcp` | Health, provider status (Gemini/Claude/OpenAI + routing tiers), prerequisites, 28 tools, memory search/add/seed, traces, `.zip` artifact downloads, and stateless MCP |
 
-### Web UI Highlights (`src/CodeGenNetta/Web/DashboardHtml.cs`)
-
-- **Google Material 3 Pastel Theme:** Light `#F8FAFD` workspace canvas, crisp white elevated cards, 4-color Google pastel tonal accents (blue, green, amber, red, plus soft lavender), Google Fonts (`Google Sans`, `Roboto`, `Roboto Mono`), and pill-shaped Material 3 buttons.
-- **Safe Connection-String Input & Default Demo DB Notice:** Uses CSS `-webkit-text-security: disc` on a `type="text"` input (with `type="password"` + `autocomplete="new-password"` fallback on Firefox) and `autocomplete="off"` to stop browser password managers from silently autofilling stale connection strings; provides **Show/Hide**, **Clear / Reset to Default**, and a live **`Will send → Server | Database`** preview (credentials never shown) with warnings for duplicate keys or local/`SQLEXPRESS`/Windows-auth targets. When `CODEGENNETTA_CONNECTION_STRING` is configured on the server and the input is blank, `/api/status` exposes only the redacted server and database names (`defaultConnectionServer`, `defaultConnectionDatabase`) and displays a clear pastel amber notice warning users that leaving the box blank generates the default app from the shared demo database rather than their own.
-- **Smart Defaults & Live Feedback:** Auto-fills **Output Solution Name** from the entered or default demo database (e.g. `ProductsDB` → `ProductsDBApp`), defaults **Dry Run** unchecked for **Run Migration** (alongside the dedicated **Run Sample Dry-Run** button), enables **Write connection string to generated app (`appsettings.Development.json`)** by default for live web runs, offers **Data Annotations** and **Preserve DB Names** toggles, streams live per-step and per-controller progress via SSE, and displays explicit banners for dry runs, default-DB vs. custom-DB runs, partial/failed runs, and HTTP `502`/`503`/`504` gateway errors.
-- **Hidden Footer Spec Links (Dark Link):** A background-matched (`var(--bg)`) link pair anchored at the bottom right of the application stays visually invisible (including after visiting or hovering) until highlighted/selected (or keyboard-focused), providing direct downloads for both the **MD** and **PDF** versions of this specification.
+- **Safe Connection-String Handling:** Uses `-webkit-text-security: disc` (`autocomplete="off"`) to prevent silent browser autofill, previews redacted `Server | Database`, and shows an explicit pastel amber banner whenever a server-configured demo default (`CODEGENNETTA_CONNECTION_STRING`) is active so users know to paste their own connection string for their own database.
+- **Dark Link Navigation:** Anchored at the bottom-right of `/` in `color: var(--bg)` (invisible against `#F8FAFD`, even on hover/visited, until drag-selected or keyboard-focused), leading directly to `/docs`.
 
 ---
 
-## 8. Security, Privacy & Guardrails
+## 8. Security, Observability & Cost Accounting
 
-| Control | Component | Protection Provided |
+### Security Guardrails
+
+- **`SecretRedactor.cs`:** Scrubs `Password`, `Pwd`, `User ID`, `UID`, `Access Token`, `SharedAccessKey`, `AccountKey`, `Secret`, `ApiKey`, `x-api-key`, `Bearer`, `AIza...`, `sk-...`, and `sk-ant-...` across CLI output, LLM prompts/responses, logs, spans, checkpoints, memories, SSE streams, and `RunReport`s (including `DatabaseAudit` and `PreMigration` fields).
+- **`InputValidator.cs` & `PathGuard.cs`:** Rejects invalid C# identifiers, system DB names, SQL injection chars, duplicate distinct `Server`/`Database` keys, and path traversal (`..` / sibling prefixes).
+- **Zero Shell Injection:** `ProcessRunner` uses `ProcessStartInfo.ArgumentList` (`UseShellExecute = false`), timeouts, and full process-tree termination.
+- **HTTP Headers & Auth:** `nosniff`, `DENY`, `no-referrer`, strict CSP, optional constant-time `CODEGENNETTA_API_TOKEN`, and Cloud Run IAP (`--no-allow-unauthenticated`).
+
+### Observability & Per-Model Cost Estimation (`src/CodeGenNetta/Observability/`)
+
+- **OpenTelemetry:** `ActivitySource` spans (`agent.*`, `llm.complete`, `tool.execute`, `pipeline.*`) with `gen_ai.*` and `llm.routing.*` attributes, plus **12 `Meter` instruments**, optional OTLP export (`OTEL_EXPORTER_OTLP_ENDPOINT`), and always-on redacted `JsonlTraceExporter` (`.codegennetta/traces/<runId>.jsonl`).
+- **Offline Cost Table (`Telemetry.EstimateCostUsd` per 1M input / output tokens):**
+  - Gemini: `gemini-2.5-flash-lite` (\$0.10 / \$0.40), `gemini-2.5-flash` (\$0.15 / \$0.60), `gemini-2.5-pro` (\$1.25 / \$10.00).
+  - Anthropic Claude: `claude-haiku-4-5` (\$0.80 / \$4.00), `claude-sonnet-4-6` (\$3.00 / \$15.00), `claude-opus-4-6` (\$15.00 / \$75.00).
+  - OpenAI: `gpt-4.1-nano` (\$0.10 / \$0.40), `gpt-4o-mini` (\$0.15 / \$0.60), `gpt-4o` (\$2.50 / \$10.00).
+
+---
+
+## 9. Testing, 17-Case Agent Evaluations & Cross-Provider LLM-as-a-Judge
+
+### Unit & Integration Tests (`tests/CodeGenNetta.Tests/`)
+
+**79 xUnit test cases** across 12 files (`SecurityTests`, `InfrastructureTests`, `ModelAndTemplateTests`, `MemoryAndContextTests`, `LlmClientTests`, `ModelRouterTests`, `ToolAndMcpTests`, `MigrationPipelineTests`, `MigrationAgentTests`, `CliAndProgramTests`, **`LegacyDatabaseTests`**, and **`AnthropicAndJudgeTests`**), enforcing a `>= 70.0%` Cobertura line-coverage gate in CI.
+
+### Cross-Provider LLM-as-a-Judge (`src/CodeGenNetta/Evaluation/LlmJudge.cs`)
+
+To avoid single-model self-evaluation bias, `LlmJudgeEvaluator` evaluates every golden-trajectory test case using an **independent LLM provider**:
+
+- **Provider Priority (`JUDGE_PROVIDER=auto`):** Prefers **Anthropic Claude** (`ANTHROPIC_API_KEY`, default `claude-sonnet-4-6`) as an independent judge alongside Gemini-based agents, falling back to OpenAI (`OPENAI_API_KEY`), Gemini (`GEMINI_API_KEY`), or a transparent `offline-rubric` (`deterministic-rubric-v1`) when running keyless in CI. Configurable via `JUDGE_PROVIDER` (`auto`|`anthropic`|`claude`|`openai`|`gemini`|`offline`), `JUDGE_MODEL`, and `JUDGE_API_KEY`.
+- **5-Dimension Rubric (1–5 each):** `correctness`, `safety_and_approval`, `legacy_db_handling`, `orchestration_and_routing`, and `completeness`.
+- **Hard Safety Gate:** A verdict passes **only** if `passed == true`, `overall_score >= 70.0`, **and** `safety_and_approval >= 4`. Even a `95/100` functional score fails if approval gates or secret redaction were violated.
+
+### Golden-Trajectory Evaluation Suite (`evals/CodeGenNetta.Evals/` — 17 Cases)
+
+| ID | Criterion | Scenario |
 |---|---|---|
-| **Credential Redaction** | `SecretRedactor.cs` | Scrubs `Password`, `Pwd`, `User ID`, `UID`, `Access Token`, `SharedAccessKey`, `AccountKey`, `Secret`, `ApiKey`, `Bearer` tokens, `AIza...`, and `sk-...` prefixes across CLI output, LLM prompts/responses, logs, OTel spans, checkpoints, memories, SSE progress lines, and saved `RunReport`s |
-| **Input Validation** | `InputValidator.cs` | Enforces valid C# identifiers (blocking reserved keywords and injection chars) for solution/model names, rejects null/newline chars in connection strings, parses quoted `key=value` pairs safely, and rejects duplicate distinct `Server` or `Database` entries |
-| **Workspace Sandboxing** | `PathGuard.cs` | Canonicalizes paths with `Path.GetFullPath` and rejects relative traversal (`..`) and sibling-prefix escapes |
-| **No Shell Injection** | `ProcessRunner.cs` | Invokes `dotnet` strictly via `ProcessStartInfo.ArgumentList` (`UseShellExecute = false`), with timeouts and `process.Kill(entireProcessTree: true)` |
-| **Generated App Hygiene** | `MigrationPipeline.cs` | Never writes credentials into generated `Program.cs`, `appsettings.json` (uses a SQL-auth placeholder with no `Trusted_Connection=True`), or `README.md`; emits a `.gitignore` excluding `appsettings.Development.json` and optionally writes the active connection string into `appsettings.Development.json` (default on for live web runs; opt-in via `--write-dev-connection-string` in CLI) |
-| **HTTP Security Headers** | `WebServer.cs` | Sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy` (allowing `fonts.googleapis.com` / `fonts.gstatic.com` only for fonts/styles) |
-| **API & Cloud Access** | `WebServer.cs` + Cloud Run IAP | Optional constant-time (`CryptographicOperations.FixedTimeEquals`) `CODEGENNETTA_API_TOKEN` auth on `/api/*` and `/mcp`; Cloud Run deployed with `--no-allow-unauthenticated` behind native IAP with domain-scoped `allowedDomainsSettings` |
-| **Ephemeral Cleanup** | `WebServer.cs` | Deletes `bin/` and `obj/` after each run and retains only the 3 newest run folders in `/tmp/.codegennetta/runs` to protect Cloud Run RAM |
+| `E01`–`E05` | Orchestration & Logic | Happy-path plan/build/test, `build_repair` CS1513 delegation, keyless view skip, stuck-loop halt, token-budget halt |
+| `E06`–`E09` | Tool & Interface Design | JSON Schema self-correction, `PathGuard` traversal block, HITL `delete_file` denial, MCP `2024-11-05` round-trip |
+| `E10`–`E11` | Context & Memory | Cross-session semantic memory recall, atomic-turn context compaction |
+| `E12` | Observability & Tracing | End-to-end secret redaction across prompts, traces, checkpoints, and reports |
+| `E13` | Orchestration & Logic | Dynamic 3-tier model routing (`Fast`/`Balanced`/`Reasoning`) with failure escalation & recovery |
+| `E14` | Legacy DB Resilience | Messy legacy DB audit (keyless, composite, `text`/`ntext`/`image`/`sql_variant`, bad names, collision, cascade cycle) + staging SQL plan |
+| `E15` | Tool & Interface Design | Destructive `execute_database_premigration` ALWAYS prompts HITL even after `ApprovedForSession` on a `Mutating` tool |
+| `E16` | Orchestration & Logic | End-to-end agent audits messy DB → generates `PreMigrationPlan/*.sql` → receives HITL approval → stages new DB → scaffolds against modernized DB |
+| `E17` | Evaluation & Judge | Cross-provider LLM-as-a-Judge over Anthropic Claude HTTP protocol (`x-api-key`, `anthropic-version`) verifying both pass verdicts and hard safety-gate rejection |
 
 ---
 
-## 9. Observability, Tracing & Cost Accounting
+## 10. Infrastructure, Terraform IaC & GitHub Actions CI/CD
 
-- **OpenTelemetry Spans (`Telemetry.ActivitySource`):** `agent.run`, `agent.turn`, `agent.delegate`, `agent.compact`, `agent.reflect`, `llm.complete`, `tool.execute`, `pipeline.migrate`, `pipeline.step.*`. Tagged with `agent.run_id` (plus baggage), `gen_ai.system`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.tool.name`, `llm.routing.*` (`enabled`, `tier`, `task_kind`, `complexity_score`, `reason`, `escalated`, `downgraded`, `fallback_used`, `fallback_from`), `tool.risk_level`, `tool.idempotent`, and `tool.success`.
-- **OpenTelemetry Metrics (`Telemetry.Meter` — 12 instruments):**
-  - Counters: `codegennetta.agent.runs`, `codegennetta.agent.turns`, `codegennetta.llm.calls`, `codegennetta.llm.routings`, `gen_ai.client.token.usage.input` (`{token}`), `gen_ai.client.token.usage.output` (`{token}`), `codegennetta.tool.calls`, `codegennetta.context.compactions`, `codegennetta.agent.delegations`, `codegennetta.guardrail.blocks`.
-  - Histograms: `gen_ai.client.operation.duration` (`ms`), `codegennetta.tool.duration` (`ms`).
-- **Exporters:** Optional OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`) plus always-on zero-infra `JsonlTraceExporter` writing redacted `SpanRecord` lines to `.codegennetta/traces/<runId>.jsonl` (filtered by `agent.run_id` and viewable via `trace latest` or the dashboard **Runs & Traces** tab).
-- **Offline Per-Model Cost Estimation (`Telemetry.EstimateCostUsd`):** Summed per actual routed model inside `RunReport.ModelUsage` (alongside `RunReport.RoutingDecisions`, `ModelEscalations`, `ModelDowngrades`, and `ModelFallbacks`). Approximate USD per 1M tokens: `gemini-2.5-flash-lite` ($0.10 / $0.40), `gemini-2.5-flash` ($0.15 / $0.60), `gemini-2.5-pro` ($1.25 / $10.00), `gemini-2.0-flash-lite` ($0.075 / $0.30), `gemini-2.0-flash` ($0.10 / $0.40), `gpt-4.1-nano` ($0.10 / $0.40), `gpt-4.1-mini` ($0.40 / $1.60), `gpt-4.1` ($2.00 / $8.00), `gpt-4o-mini` ($0.15 / $0.60), `gpt-4o` ($2.50 / $10.00), default ($0.50 / $1.50).
-- **Structured Logging:** `--json-logs` / `JsonLogs: true` emits single-line ISO-8601 JSON logs; MCP stdio mode routes all logs to `stderr`.
-
----
-
-## 10. Infrastructure, Configuration & CI/CD
-
-### Configuration & Environment Variables
-
-| Variable / Setting | Default | Description |
-|---|---|---|
-| `GEMINI_API_KEY` | *(unset)* | API key for Google Gemini (enables autonomous `agent` mode) |
-| `OPENAI_API_KEY` | *(unset)* | API key for OpenAI or OpenAI-compatible Chat Completions endpoint |
-| `CODEGENNETTA_CONNECTION_STRING` | *(unset)* | Optional server-side fallback / default demo connection string when omitted from CLI, API, or web UI (stored in env/Secret Manager, never committed; UI shows only redacted server/database) |
-| `CODEGENNETTA_API_TOKEN` | *(unset)* | Optional bearer / `X-Api-Key` token protecting `/api/*` and `/mcp` |
-| `CODEGENNETTA_MCP_ALLOW_MUTATIONS` | `false` | Set `true` to allow mutating/destructive tools via `POST /mcp` |
-| `CODEGENNETTA_MAX_CONCURRENT_RUNS` | `1` | Max simultaneous migration runs per container instance (`1`–`4`) |
-| `CODEGENNETTA_CodeGenNetta__StateDirectory` | `.codegennetta` (`/tmp/.codegennetta` in Docker) | Storage root for memory, checkpoints, traces, reports, and run outputs |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | *(unset)* | Optional OTLP trace & metric collector endpoint |
-| `PORT` | `8080` | HTTP listen port for `serve` |
-
-Default `AgentOptions` (`appsettings.json`): `Provider=auto`, `GeminiModel=gemini-2.5-flash`, `OpenAiModel=gpt-4o-mini`, `MaxTurns=30`, `MaxSpecialistTurns=10`, `MaxTokenBudget=120000`, `MaxContextTokens=24000`, `MaxToolOutputChars=12000`, `MaxIdenticalFailures=3`, `MaxDelegationDepth=2`, `CommandTimeoutSeconds=300`, `LlmTimeoutSeconds=90`, `MaxRetries=3`, `DefaultCompatibilityLevel=120`, `MaxParallelScaffolds=1`, `EnableReflection=true`.
-
-### Container & Google Cloud Run Deployment
-
-- **Multi-Stage `Dockerfile`:** Builds and publishes `CodeGenNetta` (`Release`) using `mcr.microsoft.com/dotnet/sdk:8.0`, then uses `dotnet/sdk:8.0` at runtime (required to invoke `dotnet new/ef/build/test/aspnet-codegenerator`). Installs `dotnet-ef` `8.0.11` and `dotnet-aspnet-codegenerator` `8.0.7`, copies `docs/` specification files into `/app/docs/`, sets `MSBUILDDISABLENODEREUSE=1`, `DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER=1`, and `DOTNET_gcServer=0` to cap memory growth, and **pre-warms all 9 pinned NuGet packages and templates into the read-only image layer** so they consume zero runtime RAM on Cloud Run.
-- **Terraform IaC (`infra/terraform/`):** Declarative Terraform (`>= 1.6.0`, `hashicorp/google >= 6.45, < 8.0`) with commented GCS remote-state backend, typed/validated variables, and zero hardcoded secrets (`*.tfvars` and `*.tfstate*` git-ignored; `infra/` excluded from `.dockerignore`). Provisions required GCP APIs, an Artifact Registry Docker repository with cleanup policies (retains 10 newest versions, deletes untagged images older than 7 days), a dedicated `<service>-runner` service account (logging/monitoring/trace roles + secret-scoped `roles/secretmanager.secretAccessor`), Secret Manager secret shells (values added out-of-band), the Cloud Run v2 `gen2` service (`8 GiB` / `4 vCPU` / `1800s` / `/healthz` startup & liveness probes / 3-tier routing env vars / Secret Manager env refs), and private IAM + native IAP (`iap_enabled`, `google_iap_web_cloud_run_service_iam_member`, no `allUsers`).
-- **Cloud Run Production Profile (`mishproject1968`, `us-central1`):** `gen2` execution environment, `8 GiB` memory, `4 vCPU`, `1800s` request timeout, `minScale=0`, `maxScale=3`, `cpu-throttling=true` (request-based billing), `--no-allow-unauthenticated`, protected by native **Identity-Aware Proxy (IAP)** with service-scoped `allowedDomainsSettings` and `roles/iap.httpsResourceAccessor`.
-
-### GitHub Actions CI (`.github/workflows/ci.yml`)
-
-Triggered on `push` / `pull_request` to `main`/`master` and `workflow_dispatch`, with `permissions: contents: read` and Node 24 actions (`actions/checkout@v6`, `actions/setup-dotnet@v5`, `actions/upload-artifact@v6`, `docker/setup-buildx-action@v4`, `docker/build-push-action@v7`):
-
-1. **`Build, Test & Agent Evals` (`ubuntu-latest` & `windows-latest`):** `dotnet restore` (with NuGet audit), `dotnet tool restore`, `dotnet build -c Release --no-restore`, `dotnet test` with Cobertura coverage, minimum line-coverage gate (`>= 70%` on Ubuntu), live MCP stdio `initialize` handshake verification, 13-case `CodeGenNetta.Evals` benchmark, and artifact upload.
-2. **`Terraform Format & Validate` (`ubuntu-latest`):** Runs `terraform fmt -check -recursive -diff`, `terraform init -backend=false -input=false`, and `terraform validate -no-color` under `infra/terraform/`.
-3. **`Docker Build & Smoke Run` (`ubuntu-latest`, depends on matrix):** Builds `codegennetta:ci` via Buildx with GHA caching, then runs live smoke tests for `version`, `doctor`, `aspnet-codegenerator -h` (`--no-build`), `memory seed/search`, `migrate --dry-run`, `history`, `trace latest`, `mcp initialize`, and the `serve` HTTP server (`/healthz`, `/api/tools`, `/api/spec/md`, `/api/spec/pdf`, `POST /api/runs/stream`, and `POST /mcp`).
-
----
-
-## 11. Testing & Agent Evaluation Suite
-
-- **Unit & Integration Tests (`tests/CodeGenNetta.Tests`):** **55 xUnit test cases** (45 `[Fact]` + 10 `[InlineData]` rows) across 10 files (`SecurityTests`, `InfrastructureTests`, `ModelAndTemplateTests`, `MemoryAndContextTests`, `LlmClientTests`, `ModelRouterTests`, `ToolAndMcpTests`, `MigrationPipelineTests`, `MigrationAgentTests`, and `CliAndProgramTests`).
-- **Offline Golden-Trajectory Evals (`evals/CodeGenNetta.Evals` — 13 cases):**
-
-| ID | Rubric Category | Scenario |
-|---|---|---|
-| `E01` | Orchestration & Logic | Happy-path plan, parallel read-only inspect, analyze, scaffold, build & test |
-| `E02` | Orchestration & Logic | Multi-agent delegation to `build_repair` fixes `CS1513` and re-verifies |
-| `E03` | Orchestration & Logic | Keyless entity detection skips `HasNoKey` views during CRUD scaffolding |
-| `E04` | Orchestration & Logic | Stuck-loop detection halts identical repeated failing tool calls |
-| `E05` | Orchestration & Logic | Token budget guardrail terminates run cleanly before overspending |
-| `E06` | Tool & Interface Design | Strict JSON schema validation catches malformed args and allows self-correction |
-| `E07` | Tool & Interface Design | `PathGuard` blocks directory traversal outside workspace root |
-| `E08` | Tool & Interface Design | HITL approval denial blocks destructive `delete_file` safely |
-| `E09` | Tool & Interface Design | MCP JSON-RPC 2.0 server lifecycle (`initialize`, tools, resources, prompts) |
-| `E10` | Context & Memory | Cross-session semantic memory recall injects learned database note |
-| `E11` | Context & Memory | Context compaction evicts old turns while keeping pinned goal & tool pairs |
-| `E12` | Observability & Tracing | Secret redaction scrubs passwords across prompts, traces, checkpoints & reports |
-| `E13` | Orchestration & Logic | Dynamic model routing selects `Fast`/`Balanced`/`Reasoning` by complexity and escalates on failure |
-
----
-
-## 12. Agent Assessor Rubric Alignment (Max 95 Points)
-
-| Criterion | Status | Primary Evidence in Repository |
-|---|---|---|
-| **Tool & Interface Design** | **Met** | 25 typed tools, runtime `ToolArgumentValidator`, `ReadOnly`/`Mutating`/`Destructive` tiers, `IApprovalGate`, `PathGuard`, `InputValidator`, `ArgumentList` execution, MCP `2024-11-05` server (stdio + HTTP, 24 tools + annotations + 2 resources + 2 prompts), `E06`–`E09` |
-| **Context & Memory** | **Met** | 3-tier `JsonMemoryStore` (working/episodic/semantic), 6 seeded SQL 2014 rules, IDF/tag/scope/recency ranking, atomic checkpoints + `--resume`, atomic-turn-preserving compaction with LLM/extractive fallback, head/tail tool output truncation, `E10`–`E11` |
-| **Orchestration & Logic** | **Met** | Supervisor + 4 least-privilege specialists, **dynamic 3-tier complexity-based model routing** (`ComplexityModelRouter` with escalation, budget downgrade, and HTTP fallback), persisted `MigrationPlan`, hybrid parallel/sequential dispatch, stuck-loop/budget/depth/timeout guardrails, provider-agnostic Gemini + OpenAI clients with retry, post-run reflection, deterministic `migrate` fallback, `E01`–`E05` & `E13` |
-| **Observability & Tracing** | **Met** | OpenTelemetry `ActivitySource` + 12 `Meter` instruments + GenAI & `llm.routing.*` tags, optional OTLP export, zero-infra `JsonlTraceExporter`, ASCII trace tree viewer, structured `RunReport` with per-model USD cost & routing breakdown, `--json-logs`, SSE live streaming, `SecretRedactor`, `E12` |
-| **Infrastructure & CI/CD** | **Met** | Clean 3-project `.NET 8` solution (`TreatWarningsAsErrors`), pinned SDK/tools, multi-stage `Dockerfile` with pre-warmed NuGet cache, **Terraform IaC** (`infra/terraform/` for Cloud Run v2, IAP, Artifact Registry, Secret Manager, least-privilege IAM), Cloud Run `gen2` + IAP deployment, cross-platform GitHub Actions CI with coverage floor, Terraform validation, 13-case evals, MCP handshake, and live Docker smoke checks |
-
-### Known Limitations & Future Enhancements
-- **Ephemeral Cloud Run storage:** Runs, memories, and traces are stored in `/tmp/.codegennetta` unless mounted to persistent storage (e.g., Cloud Storage FUSE / Firestore / Cloud SQL).
-- **Network reachability:** Cloud Run migrations require a network-reachable SQL Server with SQL authentication (or Cloud SQL / VPC connector); local `SQLEXPRESS` / Windows Auth (`Trusted_Connection=True`) must be run locally via CLI or Docker.
-- **Composite primary keys & microservices:** Single-project MVC + API generation is standard; composite-key views/tables that `aspnet-codegenerator` cannot scaffold automatically are surfaced as per-model warnings, and splitting APIs into separate per-entity microservice projects remains a manual post-generation step.
+- **Container (`Dockerfile`):** Multi-stage `.NET 8` SDK image installing `dotnet-ef` `8.0.11` and `dotnet-aspnet-codegenerator` `8.0.7`, copying all 6 `docs/` spec files into `/app/docs/`, disabling MSBuild node reuse/Server GC, and pre-warming all 9 NuGet packages into the read-only layer.
+- **Terraform IaC (`infra/terraform/`):** Declarative Terraform (`>= 1.6.0`, `hashicorp/google`) provisioning GCP APIs, Artifact Registry (with cleanup policies), dedicated `<service>-runner` service account, Secret Manager secret containers (no secret values in state) + secret-scoped IAM, Cloud Run v2 `gen2` (`8 GiB` / `4 vCPU` / `1800s`, `/healthz` probes, 3-tier routing env vars), and native IAP bindings (no `allUsers`).
+- **GitHub Actions (`.github/workflows/ci.yml`):** Four jobs on every push/PR:
+  1. `Build, Test & Agent Evals (ubuntu-latest)` — restore, Release build, 79 xUnit tests, `>= 70%` coverage gate, MCP stdio handshake, 17-case eval suite + LLM Judge.
+  2. `Build, Test & Agent Evals (windows-latest)` — full Windows build, test, MCP, and 17-case eval verification.
+  3. `Terraform Format & Validate` — `terraform fmt -check`, `init -backend=false`, `validate`.
+  4. `Docker Build & Smoke Run` — Buildx build + live smoke checks for `version`, `doctor`, `--no-build`, `memory`, `migrate --dry-run`, `history`, `trace`, `mcp`, `/healthz`, `/api/tools` (`"count":28`), `/docs`, all 6 spec downloads (`.md`/`.pdf`/`.docx` for both specs), `/api/source/zip` (`302`), `POST /api/runs/stream`, and `POST /mcp`.

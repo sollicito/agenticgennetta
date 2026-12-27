@@ -17,12 +17,12 @@ public static partial class SecretRedactor
     private static partial Regex BearerTokenRegex();
 
     [GeneratedRegex(
-        @"(?i)((?:api[_-]?key|x-goog-api-key|authorization)[""']?\s*[:=]\s*[""']?)(?!\*\*\*REDACTED\*\*\*)([A-Za-z0-9\-._~+/]{8,})",
+        @"(?i)((?:api[_-]?key|x-goog-api-key|x-api-key|authorization)[""']?\s*[:=]\s*[""']?)(?!\*\*\*REDACTED\*\*\*)([A-Za-z0-9\-._~+/]{8,})",
         RegexOptions.Compiled)]
     private static partial Regex ApiKeyRegex();
 
     [GeneratedRegex(
-        @"\b(AIza[0-9A-Za-z\-_]{20,}|sk-[A-Za-z0-9\-_]{16,})\b",
+        @"\b(AIza[0-9A-Za-z\-_]{20,}|sk-ant-[A-Za-z0-9\-_]{16,}|sk-[A-Za-z0-9\-_]{16,})\b",
         RegexOptions.Compiled)]
     private static partial Regex KnownKeyPrefixRegex();
 

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using CodeGenNetta.Database;
 using CodeGenNetta.Generation;
 using CodeGenNetta.Infrastructure;
 using CodeGenNetta.Memory;
@@ -42,7 +43,7 @@ public delegate Task<ToolResult> DelegationHandler(string role, string task, Can
 public sealed class ToolExecutionContext
 {
     public required string RunId { get; init; }
-    public required MigrationRequest Request { get; init; }
+    public required MigrationRequest Request { get; set; }
     public required PathGuard PathGuard { get; init; }
     public required IFileSystem FileSystem { get; init; }
     public required MigrationPipeline Pipeline { get; init; }
@@ -53,6 +54,10 @@ public sealed class ToolExecutionContext
     public int MaxDelegationDepth { get; init; } = 2;
     public bool DryRun => Request.DryRun;
     public IReadOnlyList<string> ScopedModels { get; set; } = [];
+    public DatabaseSchemaSnapshot? LastSchemaSnapshot { get; set; }
+    public DatabaseAuditReport? LastAuditReport { get; set; }
+    public DatabasePreMigrationPlan? LastPreMigrationPlan { get; set; }
+    public DatabasePreMigrationResult? LastPreMigrationResult { get; set; }
 }
 
 public interface ITool

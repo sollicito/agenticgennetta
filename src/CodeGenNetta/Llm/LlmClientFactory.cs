@@ -15,15 +15,17 @@ public static class LlmClientFactory
         Func<string, string?> env = getEnv ?? Environment.GetEnvironmentVariable;
         string provider = (providerOverride ?? options.Provider).Trim().ToLowerInvariant();
         string? geminiKey = env("GEMINI_API_KEY");
+        string? anthropicKey = env("ANTHROPIC_API_KEY");
         string? openAiKey = env("OPENAI_API_KEY");
 
         if (provider == "auto")
         {
             if (!string.IsNullOrWhiteSpace(geminiKey)) provider = "gemini";
+            else if (!string.IsNullOrWhiteSpace(anthropicKey)) provider = "anthropic";
             else if (!string.IsNullOrWhiteSpace(openAiKey)) provider = "openai";
             else
             {
-                return (null, "No LLM API key found. Set GEMINI_API_KEY or OPENAI_API_KEY, pass --fallback to run the deterministic pipeline, or run 'codegennetta migrate'.");
+                return (null, "No LLM API key found. Set GEMINI_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY, pass --fallback to run the deterministic pipeline, or run 'codegennetta migrate'.");
             }
         }
 
@@ -35,11 +37,15 @@ public static class LlmClientFactory
                 ? (null, "Provider 'gemini' selected, but GEMINI_API_KEY is not set.")
                 : (new GeminiLlmClient(http, geminiKey, modelOverride ?? options.GeminiModel, maxRetries: options.MaxRetries), null),
 
+            "anthropic" or "claude" => string.IsNullOrWhiteSpace(anthropicKey)
+                ? (null, "Provider 'anthropic' selected, but ANTHROPIC_API_KEY is not set.")
+                : (new AnthropicLlmClient(http, anthropicKey, modelOverride ?? options.AnthropicModel, baseUrlOverride ?? options.AnthropicBaseUrl, options.MaxRetries), null),
+
             "openai" or "openai-compatible" => string.IsNullOrWhiteSpace(openAiKey)
                 ? (null, "Provider 'openai' selected, but OPENAI_API_KEY is not set.")
                 : (new OpenAiCompatibleLlmClient(http, openAiKey, modelOverride ?? options.OpenAiModel, baseUrlOverride ?? options.OpenAiBaseUrl, options.MaxRetries), null),
 
-            _ => (null, $"Unknown LLM provider '{provider}'. Expected: auto, gemini, or openai.")
+            _ => (null, $"Unknown LLM provider '{provider}'. Expected: auto, gemini, anthropic, or openai.")
         };
     }
 
@@ -76,6 +82,7 @@ public static class LlmClientFactory
         (string defaultFast, string defaultReasoning) = balanced.ProviderName switch
         {
             "gemini" => (options.GeminiFastModel, options.GeminiReasoningModel),
+            "anthropic" => (options.AnthropicFastModel, options.AnthropicReasoningModel),
             "openai" => (options.OpenAiFastModel, options.OpenAiReasoningModel),
             _ => (balanced.ModelName, balanced.ModelName)
         };

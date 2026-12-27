@@ -190,18 +190,31 @@ jobs:
               sleep 0.5
             done
             curl -sf http://127.0.0.1:18080/healthz && echo ""
-            curl -sf http://127.0.0.1:18080/api/tools | grep -q '"count":25'
+            curl -sf http://127.0.0.1:18080/api/tools | grep -q '"count":28'
+            curl -sf http://127.0.0.1:18080/docs | grep -q 'Generated Application Specification'
             SSE_OUT=$(curl -sfN -X POST -H 'Content-Type: application/json' -d '{"mode":"migrate","dryRun":true,"useSample":true}' http://127.0.0.1:18080/api/runs/stream)
             grep -q '"type":"result"' <<< "$SSE_OUT"
+            AUDIT_OUT=$(curl -sf -X POST -H 'Content-Type: application/json' -d '{"useSample":true}' http://127.0.0.1:18080/api/database/audit)
+            grep -q '"preMigrationRecommended":true' <<< "$AUDIT_OUT"
             SPEC_MD=$(curl -sf http://127.0.0.1:18080/api/spec/md)
             grep -q '^# CodeGenNetta' <<< "$SPEC_MD"
+            GEN_MD=$(curl -sf http://127.0.0.1:18080/api/spec/generated/md)
+            grep -q '^# CodeGenNetta' <<< "$GEN_MD"
             curl -sf http://127.0.0.1:18080/api/spec/pdf -o /tmp/spec-check.pdf
             head -c 4 /tmp/spec-check.pdf | grep -q '%PDF'
-            rm -f /tmp/spec-check.pdf
+            curl -sf http://127.0.0.1:18080/api/spec/generated/pdf -o /tmp/gen-spec-check.pdf
+            head -c 4 /tmp/gen-spec-check.pdf | grep -q '%PDF'
+            curl -sf http://127.0.0.1:18080/api/spec/docx -o /tmp/spec-check.docx
+            head -c 2 /tmp/spec-check.docx | grep -q 'PK'
+            curl -sf http://127.0.0.1:18080/api/spec/generated/docx -o /tmp/gen-spec-check.docx
+            head -c 2 /tmp/gen-spec-check.docx | grep -q 'PK'
+            rm -f /tmp/spec-check.pdf /tmp/gen-spec-check.pdf /tmp/spec-check.docx /tmp/gen-spec-check.docx
+            SRC_STATUS=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/source/zip)
+            test "$SRC_STATUS" -eq 302
             curl -sf -X POST -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' http://127.0.0.1:18080/mcp | grep -q '"protocolVersion":"2024-11-05"'
             docker rm -f cgn-web-smoke >/dev/null 2>&1 || true
             trap - EXIT
-            echo "Web server /healthz, /api/tools, and POST /mcp OK"
+            echo "Web server /healthz, /docs, /api/tools (28), /api/database/audit, 6 specs (md/pdf/docx), /api/source/zip (302), and POST /mcp OK"
           } 2>&1 | tee docker-smoke.log
           RC=${PIPESTATUS[0]}
           set -e

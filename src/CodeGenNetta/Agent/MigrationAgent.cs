@@ -209,9 +209,9 @@ public sealed class MigrationAgent
         {
             RunId = effectiveRunId,
             Mode = "agent",
-            Database = request.DatabaseName,
-            OutputName = request.SolutionName,
-            OutputDirectory = request.OutputDirectory,
+            Database = rootToolContext.Request.DatabaseName,
+            OutputName = rootToolContext.Request.SolutionName,
+            OutputDirectory = rootToolContext.Request.OutputDirectory,
             Provider = defaultClient.ProviderName,
             Model = defaultClient.ModelName,
             ModelRoutingEnabled = _router.IsRoutingEnabled,
@@ -239,6 +239,8 @@ public sealed class MigrationAgent
             Compactions = counters.Compactions,
             GuardrailBlocks = counters.GuardrailBlocks,
             TraceFile = traceFile,
+            DatabaseAudit = rootToolContext.LastAuditReport,
+            PreMigration = rootToolContext.LastPreMigrationResult,
             Steps = counters.Steps,
             Warnings = counters.Warnings,
             Errors = counters.Errors
@@ -283,6 +285,10 @@ public sealed class MigrationAgent
             DelegationDepth = parentCtx.DelegationDepth + 1,
             MaxDelegationDepth = parentCtx.MaxDelegationDepth,
             ScopedModels = parentCtx.ScopedModels,
+            LastSchemaSnapshot = parentCtx.LastSchemaSnapshot,
+            LastAuditReport = parentCtx.LastAuditReport,
+            LastPreMigrationPlan = parentCtx.LastPreMigrationPlan,
+            LastPreMigrationResult = parentCtx.LastPreMigrationResult,
             DelegateAsync = (r, t, token) => ExecuteSpecialistAsync(r, t, childCtx!, gate, counters, parentMemories, token)
         };
 
@@ -304,11 +310,16 @@ public sealed class MigrationAgent
             promptHint: task,
             ct: ct);
 
-        // Propagate discovered models back to supervisor
+        // Propagate discovered models and schema audit/pre-migration artifacts back to supervisor
         if (childCtx.ScopedModels.Count > 0)
         {
             parentCtx.ScopedModels = childCtx.ScopedModels;
         }
+        if (childCtx.LastSchemaSnapshot is not null) parentCtx.LastSchemaSnapshot = childCtx.LastSchemaSnapshot;
+        if (childCtx.LastAuditReport is not null) parentCtx.LastAuditReport = childCtx.LastAuditReport;
+        if (childCtx.LastPreMigrationPlan is not null) parentCtx.LastPreMigrationPlan = childCtx.LastPreMigrationPlan;
+        if (childCtx.LastPreMigrationResult is not null) parentCtx.LastPreMigrationResult = childCtx.LastPreMigrationResult;
+        parentCtx.Request = childCtx.Request;
 
         if (status != "succeeded")
         {

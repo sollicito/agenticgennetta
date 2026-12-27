@@ -327,7 +327,20 @@ public sealed partial class JsonMemoryStore : IMemoryStore
             Steps = report.Steps.Select(s => s with { Detail = SecretRedactor.Redact(s.Detail) }).ToList(),
             RoutingDecisions = report.RoutingDecisions.Select(r => r with { Reason = SecretRedactor.Redact(r.Reason) }).ToList(),
             Warnings = report.Warnings.Select(SecretRedactor.Redact).ToList(),
-            Errors = report.Errors.Select(SecretRedactor.Redact).ToList()
+            Errors = report.Errors.Select(SecretRedactor.Redact).ToList(),
+            DatabaseAudit = report.DatabaseAudit is null
+                ? null
+                : report.DatabaseAudit with { Summary = SecretRedactor.Redact(report.DatabaseAudit.Summary) },
+            PreMigration = report.PreMigration is null
+                ? null
+                : report.PreMigration with
+                {
+                    Summary = SecretRedactor.Redact(report.PreMigration.Summary),
+                    EffectiveConnectionStringRedacted = report.PreMigration.EffectiveConnectionStringRedacted is null
+                        ? null
+                        : SecretRedactor.Redact(report.PreMigration.EffectiveConnectionStringRedacted),
+                    Warnings = report.PreMigration.Warnings.Select(SecretRedactor.Redact).ToList()
+                }
         };
         string path = Path.Combine(ReportsDir, $"{SanitizeId(report.RunId)}.json");
         await _fs.WriteAllTextAtomicAsync(path, JsonSerializer.Serialize(sanitized, JsonOptions), ct);

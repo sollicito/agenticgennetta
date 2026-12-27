@@ -1,5 +1,6 @@
 using CodeGenNetta.Agent;
 using CodeGenNetta.Configuration;
+using CodeGenNetta.Database;
 using CodeGenNetta.Generation;
 using CodeGenNetta.Infrastructure;
 using CodeGenNetta.Llm;
@@ -92,6 +93,7 @@ public static class Program
         services.AddSingleton<IProcessRunner>(_ => new ProcessRunner(TimeSpan.FromSeconds(Math.Max(10, options.CommandTimeoutSeconds))));
         services.AddSingleton<IModelEnricher, ModelEnricher>();
         services.AddSingleton<IModelAnalyzer, ModelAnalyzer>();
+        services.AddSingleton<ISqlDatabaseService, SqlServerDatabaseService>();
         services.AddSingleton<IMemoryStore>(sp => new JsonMemoryStore(options.StateDirectory, sp.GetRequiredService<IFileSystem>()));
         services.AddSingleton(_ => new ContextManager(options.MaxContextTokens, options.MaxToolOutputChars));
         services.AddSingleton<MigrationPipeline>(sp => new MigrationPipeline(
@@ -101,7 +103,8 @@ public static class Program
             sp.GetRequiredService<IModelAnalyzer>(),
             sp.GetRequiredService<IMemoryStore>(),
             sp.GetRequiredService<ILogger<MigrationPipeline>>(),
-            options.MaxRetries));
+            options.MaxRetries,
+            sp.GetRequiredService<ISqlDatabaseService>()));
         services.AddSingleton(_ => new ToolRegistry(MigrationTools.CreateAll()));
 
         await using ServiceProvider provider = services.BuildServiceProvider();
@@ -118,7 +121,7 @@ public static class Program
                 CliCommandKind.Memory => await RunMemoryAsync(provider, parsed, stdout, ct),
                 CliCommandKind.Mcp => await RunMcpAsync(provider, parsed, stdin, stdout, ct),
                 CliCommandKind.Serve => await WebServer.RunAsync(provider, options, parsed, getEnv, ct),
-                CliCommandKind.Migrate => await RunMigrateAsync(provider, options, parsed, stdout, stderr, ct),
+                CliCommandKind.Migrate => await RunMigrateAsync(provider, options, parsed, stdin, stdout, stderr, ct),
                 CliCommandKind.Agent => await RunAgentAsync(provider, options, parsed, stdin, stdout, stderr, getEnv, ct),
                 _ => 2
             };
@@ -169,16 +172,20 @@ public static class Program
         }
 
         bool hasGemini = !string.IsNullOrWhiteSpace(env("GEMINI_API_KEY"));
+        bool hasAnthropic = !string.IsNullOrWhiteSpace(env("ANTHROPIC_API_KEY"));
         bool hasOpenAi = !string.IsNullOrWhiteSpace(env("OPENAI_API_KEY"));
         bool hasOtlp = !string.IsNullOrWhiteSpace(env("OTEL_EXPORTER_OTLP_ENDPOINT"));
         await stdout.WriteLineAsync($"[{(hasGemini ? "OK  " : "INFO")}] GEMINI_API_KEY: {(hasGemini ? "configured" : "not set")}");
+        await stdout.WriteLineAsync($"[{(hasAnthropic ? "OK  " : "INFO")}] ANTHROPIC_API_KEY: {(hasAnthropic ? "configured" : "not set")}");
         await stdout.WriteLineAsync($"[{(hasOpenAi ? "OK  " : "INFO")}] OPENAI_API_KEY: {(hasOpenAi ? "configured" : "not set")}");
         await stdout.WriteLineAsync($"[{(hasOtlp ? "OK  " : "INFO")}] OTEL_EXPORTER_OTLP_ENDPOINT: {(hasOtlp ? "configured" : "not set (using local JSONL traces)")}");
         string tiers = hasGemini
             ? $"fast={options.GeminiFastModel}, balanced={options.GeminiModel}, reasoning={options.GeminiReasoningModel}"
-            : hasOpenAi
-                ? $"fast={options.OpenAiFastModel}, balanced={options.OpenAiModel}, reasoning={options.OpenAiReasoningModel}"
-                : "none (deterministic only)";
+            : hasAnthropic
+                ? $"fast={options.AnthropicFastModel}, balanced={options.AnthropicModel}, reasoning={options.AnthropicReasoningModel}"
+                : hasOpenAi
+                    ? $"fast={options.OpenAiFastModel}, balanced={options.OpenAiModel}, reasoning={options.OpenAiReasoningModel}"
+                    : "none (deterministic only)";
         await stdout.WriteLineAsync($"[INFO] Model routing: {(options.EnableModelRouting ? "enabled" : "disabled")} ({tiers})");
 
         return report.AllReady ? 0 : 1;
@@ -291,15 +298,35 @@ public static class Program
         return 0;
     }
 
-    private static async Task<int> RunMigrateAsync(ServiceProvider provider, AgentOptions options, CliParseResult parsed, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    private static async Task<int> RunMigrateAsync(ServiceProvider provider, AgentOptions options, CliParseResult parsed, TextReader stdin, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
         MigrationRequest request = BuildRequest(parsed, options);
+        MigrationPipeline pipeline = provider.GetRequiredService<MigrationPipeline>();
+
+        if (request.PreMigrate && !request.DryRun && !request.PreMigrationApproved)
+        {
+            (DatabaseSchemaSnapshot snapshot, DatabaseAuditReport audit) = await pipeline.AuditDatabaseAsync(request, ct);
+            DatabasePreMigrationPlan plan = pipeline.PlanPreMigration(snapshot, audit, request.PreMigrateTargetDatabase, request.PreMigrateCopyData);
+            await stderr.WriteLineAsync($"\n[APPROVAL REQUIRED] Legacy Database Pre-Migration");
+            await stderr.WriteLineAsync($"  Source (untouched): {plan.SourceDatabase} (health {plan.SourceHealthScore}/100, {audit.BlockingCount} blocking, {audit.WarningCount} warning)");
+            await stderr.WriteLineAsync($"  New target DB:      {plan.TargetDatabase} (projected health {plan.ProjectedHealthScore}/100, {plan.Tables.Count} table(s), copyData={plan.CopyData})");
+            await stderr.WriteAsync("  Approve creating this new modernized database before code generation? [y]es / [n]o: ");
+            await stderr.FlushAsync(ct);
+            string? answer = await stdin.ReadLineAsync(ct);
+            if (!string.Equals(answer?.Trim(), "y", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(answer?.Trim(), "yes", StringComparison.OrdinalIgnoreCase))
+            {
+                await stderr.WriteLineAsync("Pre-migration declined by user. No database was created.");
+                return 1;
+            }
+            request = request with { PreMigrationApproved = true };
+        }
+
         string runId = parsed.ResumeRunId ?? $"mig-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}"[..28];
         IMemoryStore memory = provider.GetRequiredService<IMemoryStore>();
         string tracePath = memory.GetTracePath(runId);
 
         using var exporter = new JsonlTraceExporter(tracePath, runId);
-        MigrationPipeline pipeline = provider.GetRequiredService<MigrationPipeline>();
         RunReport report = await pipeline.ExecuteAsync(request, runId, tracePath, ct);
 
         await PrintReportAsync(report, stdout, stderr);
@@ -330,7 +357,7 @@ public static class Program
             if (parsed.FallbackToDeterministic)
             {
                 await stderr.WriteLineAsync($"Warning: {error} Falling back to deterministic 'migrate' pipeline.");
-                return await RunMigrateAsync(provider, options, parsed, stdout, stderr, ct);
+                return await RunMigrateAsync(provider, options, parsed, stdin, stdout, stderr, ct);
             }
             await stderr.WriteLineAsync($"Error: {error}");
             return 1;
@@ -377,7 +404,12 @@ public static class Program
             parsed.ResumeRunId,
             parsed.Parallel ?? options.MaxParallelScaffolds,
             parsed.UseDataAnnotations,
-            parsed.UseDatabaseNames);
+            parsed.UseDatabaseNames,
+            parsed.AuditSchema,
+            parsed.PreMigrate,
+            parsed.PreMigrateTargetDatabase,
+            !parsed.PreMigrateNoData,
+            parsed.ApprovePreMigration);
 
     private static async Task PrintReportAsync(RunReport report, TextWriter stdout, TextWriter stderr)
     {

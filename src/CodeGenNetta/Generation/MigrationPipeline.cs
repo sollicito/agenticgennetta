@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Text;
+using CodeGenNetta.Database;
 using CodeGenNetta.Infrastructure;
 using CodeGenNetta.Memory;
 using CodeGenNetta.Observability;
@@ -22,6 +24,7 @@ public sealed class MigrationPipeline
     private readonly IMemoryStore _memoryStore;
     private readonly ILogger<MigrationPipeline> _logger;
     private readonly int _maxRetries;
+    private readonly ISqlDatabaseService _databaseService;
 
     public MigrationPipeline(
         IProcessRunner processRunner,
@@ -30,7 +33,8 @@ public sealed class MigrationPipeline
         IModelAnalyzer modelAnalyzer,
         IMemoryStore memoryStore,
         ILogger<MigrationPipeline> logger,
-        int maxRetries = 2)
+        int maxRetries = 2,
+        ISqlDatabaseService? databaseService = null)
     {
         _processRunner = processRunner;
         _fileSystem = fileSystem;
@@ -39,7 +43,75 @@ public sealed class MigrationPipeline
         _memoryStore = memoryStore;
         _logger = logger;
         _maxRetries = Math.Max(0, maxRetries);
+        _databaseService = databaseService ?? new SqlServerDatabaseService();
     }
+
+    public async Task<(DatabaseSchemaSnapshot Snapshot, DatabaseAuditReport Audit)> AuditDatabaseAsync(
+        MigrationRequest request,
+        CancellationToken ct = default)
+    {
+        DatabaseSchemaSnapshot snapshot = await _databaseService.IntrospectSchemaAsync(request.ConnectionString, request.Tables, ct);
+        DatabaseAuditReport audit = LegacySchemaAuditor.Audit(snapshot);
+        return (snapshot, audit);
+    }
+
+    public DatabasePreMigrationPlan PlanPreMigration(
+        DatabaseSchemaSnapshot snapshot,
+        DatabaseAuditReport audit,
+        string? targetDatabaseName = null,
+        bool copyData = true) =>
+        LegacySchemaAuditor.BuildPreMigrationPlan(snapshot, audit, targetDatabaseName, copyData);
+
+    public async Task<string> WritePreMigrationArtifactsAsync(
+        string outputDirectory,
+        DatabaseAuditReport audit,
+        DatabasePreMigrationPlan plan,
+        CancellationToken ct = default)
+    {
+        string planDir = Path.Combine(outputDirectory, "PreMigrationPlan");
+        _fileSystem.CreateDirectory(planDir);
+        await _fileSystem.WriteAllTextAsync(Path.Combine(planDir, "01_create_schema.sql"), plan.DdlScript, ct);
+        await _fileSystem.WriteAllTextAsync(Path.Combine(planDir, "02_copy_data.sql"), plan.DataCopyScript, ct);
+        await _fileSystem.WriteAllTextAsync(Path.Combine(planDir, "03_verify_counts.sql"), plan.VerificationScript, ct);
+
+        var md = new StringBuilder();
+        md.AppendLine($"# Legacy Database Pre-Migration Plan: `{plan.SourceDatabase}` -> `{plan.TargetDatabase}`");
+        md.AppendLine();
+        md.AppendLine($"- **Source Database (untouched):** `{plan.SourceDatabase}` (Health: `{plan.SourceHealthScore}/100`)");
+        md.AppendLine($"- **Target Staging Database (new):** `{plan.TargetDatabase}` (Projected Health: `{plan.ProjectedHealthScore}/100`)");
+        md.AppendLine($"- **Copy Data:** `{plan.CopyData}`");
+        md.AppendLine($"- **Tables Staged:** `{plan.Tables.Count}`");
+        md.AppendLine();
+        md.AppendLine("## Audit Summary");
+        md.AppendLine(audit.Summary);
+        md.AppendLine();
+        if (audit.Issues.Count > 0)
+        {
+            md.AppendLine("| Severity | Kind | Object | Issue | Recommended Fix |");
+            md.AppendLine("| --- | --- | --- | --- | --- |");
+            foreach (SchemaIssue issue in audit.Issues)
+            {
+                string obj = string.IsNullOrEmpty(issue.Column) ? $"{issue.Schema}.{issue.Table}" : $"{issue.Schema}.{issue.Table}.{issue.Column}";
+                md.AppendLine($"| {issue.Severity} | {issue.Kind} | `{obj}` | {issue.Description} | {issue.RecommendedFix} |");
+            }
+            md.AppendLine();
+        }
+        md.AppendLine("## Table Mappings");
+        md.AppendLine("| Source | Target | Surrogate Key | Composite Key -> Unique |");
+        md.AppendLine("| --- | --- | --- | --- |");
+        foreach (TableMigrationMapping t in plan.Tables)
+        {
+            md.AppendLine($"| `{t.SourceSchema}.{t.SourceTable}` | `{t.TargetSchema}.{t.TargetTable}` | {(t.AddedSurrogateKey ? $"`{t.SurrogateKeyColumn}`" : "kept natural PK")} | {(t.ConvertedCompositeKeyToUnique ? "Yes" : "No")} |");
+        }
+        await _fileSystem.WriteAllTextAsync(Path.Combine(planDir, "migration-plan.md"), md.ToString(), ct);
+        return planDir;
+    }
+
+    public Task<(DatabasePreMigrationResult Result, string EffectiveConnectionString)> ExecutePreMigrationAsync(
+        MigrationRequest request,
+        DatabasePreMigrationPlan plan,
+        CancellationToken ct = default) =>
+        _databaseService.ExecutePreMigrationAsync(request.ConnectionString, plan, request.DryRun, ct);
 
     public async Task<PrerequisiteReport> CheckPrerequisitesAsync(string workingDirectory, CancellationToken ct = default)
     {
@@ -467,51 +539,111 @@ public sealed class MigrationPipeline
         }
 
         IReadOnlyList<string> scaffoldableModels = [];
+        MigrationRequest effectiveRequest = request;
+        DatabaseAuditReport? databaseAudit = null;
+        DatabasePreMigrationResult? preMigrationResult = null;
         string status = "succeeded";
         try
         {
-            await RunStepAsync("create_solution", () => CreateSolutionAndProjectsAsync(request, ct));
-            await RunStepAsync("add_packages", () => AddPackagesAsync(request, ct));
-            await RunStepAsync("scaffold_dbcontext", () => ScaffoldDbContextAsync(request, ct));
+            if (request.PreMigrate)
+            {
+                if (!request.DryRun && !request.PreMigrationApproved)
+                {
+                    throw new InvalidOperationException(
+                        "Database pre-migration requires explicit human approval before creating a new staging database. Review the schema audit and SQL plan, then pass --approve-premigration (CLI) or click Approve in the web dashboard.");
+                }
+
+                DatabaseSchemaSnapshot? snapshot = null;
+                DatabasePreMigrationPlan? prePlan = null;
+
+                await RunStepAsync("audit_database_schema", async () =>
+                {
+                    if (request.DryRun)
+                    {
+                        return "[dry-run] Would introspect source database schema for legacy design issues before pre-migration.";
+                    }
+                    (snapshot, databaseAudit) = await AuditDatabaseAsync(request, ct);
+                    return databaseAudit.Summary;
+                });
+
+                await RunStepAsync("premigrate_database", async () =>
+                {
+                    if (request.DryRun)
+                    {
+                        string dryTarget = request.PreMigrateTargetDatabase ?? LegacySchemaAuditor.SuggestModernizedDatabaseName(request.DatabaseName);
+                        return $"[dry-run] Would create modernized staging database '{dryTarget}' (copyData={request.PreMigrateCopyData}) after human approval and scaffold from it.";
+                    }
+                    prePlan = PlanPreMigration(snapshot!, databaseAudit!, request.PreMigrateTargetDatabase, request.PreMigrateCopyData);
+                    await WritePreMigrationArtifactsAsync(request.OutputDirectory, databaseAudit!, prePlan, ct);
+                    (preMigrationResult, string newConn) = await ExecutePreMigrationAsync(request, prePlan, ct);
+                    effectiveRequest = request with { ConnectionString = newConn };
+                    warnings.AddRange(preMigrationResult.Warnings);
+                    return preMigrationResult.Summary;
+                });
+            }
+            else if (request.AuditSchema)
+            {
+                await RunStepAsync("audit_database_schema", async () =>
+                {
+                    if (request.DryRun)
+                    {
+                        return "[dry-run] Would audit source database schema for legacy design issues.";
+                    }
+                    (_, databaseAudit) = await AuditDatabaseAsync(request, ct);
+                    if (databaseAudit.PreMigrationRecommended)
+                    {
+                        warnings.Add($"Schema audit scored {databaseAudit.HealthScore}/100 ({databaseAudit.BlockingCount} blocking issue(s)); pre-migrating to a new modernized database is recommended.");
+                    }
+                    return databaseAudit.Summary;
+                });
+            }
+
+            await RunStepAsync("create_solution", () => CreateSolutionAndProjectsAsync(effectiveRequest, ct));
+            await RunStepAsync("add_packages", () => AddPackagesAsync(effectiveRequest, ct));
+            await RunStepAsync("scaffold_dbcontext", () => ScaffoldDbContextAsync(effectiveRequest, ct));
 
             await RunStepAsync("analyze_models", async () =>
             {
-                if (request.DryRun)
+                if (effectiveRequest.DryRun)
                 {
                     return "[dry-run] Skipped schema analysis (no database was queried or scaffolded).";
                 }
 
-                SchemaAnalysisReport analysis = await AnalyzeModelsAsync(request, ct);
+                SchemaAnalysisReport analysis = await AnalyzeModelsAsync(effectiveRequest, ct);
                 scaffoldableModels = analysis.Entities.Select(e => e.Name).ToList();
                 warnings.AddRange(analysis.Warnings);
+                if (analysis.SchemaRisks is { Count: > 0 })
+                {
+                    warnings.AddRange(analysis.SchemaRisks);
+                }
                 return $"Found {analysis.Entities.Count} keyed entity model(s) and {analysis.KeylessEntities.Count} keyless/unkeyed entity model(s).";
             });
 
-            if (scaffoldableModels.Count == 0 && !request.DryRun && checkpoint.CompletedSteps.Contains("analyze_models"))
+            if (scaffoldableModels.Count == 0 && !effectiveRequest.DryRun && checkpoint.CompletedSteps.Contains("analyze_models"))
             {
-                SchemaAnalysisReport reloaded = await AnalyzeModelsAsync(request, ct);
+                SchemaAnalysisReport reloaded = await AnalyzeModelsAsync(effectiveRequest, ct);
                 scaffoldableModels = reloaded.Entities.Select(e => e.Name).ToList();
             }
 
             await RunStepAsync("enrich_models", async () =>
             {
-                EnrichmentReport enrich = await EnrichModelsAsync(request, ct);
+                EnrichmentReport enrich = await EnrichModelsAsync(effectiveRequest, ct);
                 return $"Scanned {enrich.FilesScanned} model(s), modified {enrich.FilesModified}, added {enrich.AttributesAdded} [Display] attribute(s).";
             });
 
-            await RunStepAsync("configure_program", () => ConfigureProgramAndSettingsAsync(request, ct));
+            await RunStepAsync("configure_program", () => ConfigureProgramAndSettingsAsync(effectiveRequest, ct));
 
-            bool useNoBuildScaffold = !request.DryRun && scaffoldableModels.Count > 0;
+            bool useNoBuildScaffold = !effectiveRequest.DryRun && scaffoldableModels.Count > 0;
             if (scaffoldableModels.Count > 0)
             {
                 await RunStepAsync("build_before_scaffold", async () =>
                 {
-                    if (request.DryRun)
+                    if (effectiveRequest.DryRun)
                     {
                         return "[dry-run] Would build project once before controller scaffolding (--no-build).";
                     }
 
-                    ProcessResult preBuild = await RunProjectBuildAsync(request, ct);
+                    ProcessResult preBuild = await RunProjectBuildAsync(effectiveRequest, ct);
                     if (!preBuild.Success)
                     {
                         throw new InvalidOperationException($"Project failed to build before scaffolding (exit {preBuild.ExitCode}): {preBuild.CombinedOutput}");
@@ -521,24 +653,24 @@ public sealed class MigrationPipeline
             }
 
             await RunStepAsync("scaffold_mvc_controllers", async () =>
-                await ScaffoldControllersBatchAsync(request, scaffoldableModels, isApi: false, useNoBuildScaffold, warnings, onProgress, ct));
+                await ScaffoldControllersBatchAsync(effectiveRequest, scaffoldableModels, isApi: false, useNoBuildScaffold, warnings, onProgress, ct));
 
-            if (!request.SkipApi)
+            if (!effectiveRequest.SkipApi)
             {
                 await RunStepAsync("scaffold_api_controllers", async () =>
-                    await ScaffoldControllersBatchAsync(request, scaffoldableModels, isApi: true, useNoBuildScaffold, warnings, onProgress, ct));
+                    await ScaffoldControllersBatchAsync(effectiveRequest, scaffoldableModels, isApi: true, useNoBuildScaffold, warnings, onProgress, ct));
             }
 
-            await RunStepAsync("update_layout", () => UpdateLayoutAsync(request, scaffoldableModels, ct));
+            await RunStepAsync("update_layout", () => UpdateLayoutAsync(effectiveRequest, scaffoldableModels, ct));
 
-            if (!request.SkipTests)
+            if (!effectiveRequest.SkipTests)
             {
-                await RunStepAsync("generate_tests", () => GenerateControllerTestsAsync(request, scaffoldableModels, ct));
+                await RunStepAsync("generate_tests", () => GenerateControllerTestsAsync(effectiveRequest, scaffoldableModels, ct));
             }
 
             await RunStepAsync("verify_build", async () =>
             {
-                ProcessResult build = await RunBuildAsync(request, ct);
+                ProcessResult build = await RunBuildAsync(effectiveRequest, ct);
                 if (!build.Success)
                 {
                     throw new InvalidOperationException($"Generated solution failed to build (exit {build.ExitCode}): {build.CombinedOutput}");
@@ -546,11 +678,11 @@ public sealed class MigrationPipeline
                 return "Generated solution built cleanly.";
             });
 
-            if (!request.SkipTests)
+            if (!effectiveRequest.SkipTests)
             {
                 await RunStepAsync("verify_tests", async () =>
                 {
-                    ProcessResult test = await RunTestsAsync(request, ct);
+                    ProcessResult test = await RunTestsAsync(effectiveRequest, ct);
                     if (!test.Success)
                     {
                         warnings.Add($"Generated tests reported failures (exit {test.ExitCode}). Inspect output and run 'agent' mode to repair.");
@@ -575,9 +707,9 @@ public sealed class MigrationPipeline
         {
             RunId = runId,
             Mode = "migrate",
-            Database = request.DatabaseName,
-            OutputName = request.SolutionName,
-            OutputDirectory = request.OutputDirectory,
+            Database = effectiveRequest.DatabaseName,
+            OutputName = effectiveRequest.SolutionName,
+            OutputDirectory = effectiveRequest.OutputDirectory,
             Status = status,
             StopReason = status == "failed" ? "step_failed" : "completed",
             Summary = status == "failed"
@@ -586,6 +718,8 @@ public sealed class MigrationPipeline
             StartedAtUtc = startedAt,
             CompletedAtUtc = DateTimeOffset.UtcNow,
             TraceFile = traceFile,
+            DatabaseAudit = databaseAudit,
+            PreMigration = preMigrationResult,
             Steps = steps,
             Warnings = warnings,
             Errors = errors

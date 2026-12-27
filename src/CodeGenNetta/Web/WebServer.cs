@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -6,6 +7,7 @@ using System.Text.Json.Serialization;
 using System.Threading.Channels;
 using CodeGenNetta.Agent;
 using CodeGenNetta.Configuration;
+using CodeGenNetta.Database;
 using CodeGenNetta.Generation;
 using CodeGenNetta.Infrastructure;
 using CodeGenNetta.Llm;
@@ -42,7 +44,20 @@ public sealed record StartRunRequest(
     bool? UseDatabaseNames = null,
     string? FastModel = null,
     string? ReasoningModel = null,
-    bool? EnableModelRouting = null);
+    bool? EnableModelRouting = null,
+    bool? AuditSchema = null,
+    bool? PreMigrate = null,
+    string? PreMigrateTargetDatabase = null,
+    bool? PreMigrateCopyData = null,
+    bool? PreMigrationApproved = null,
+    string? PreMigrationApprovalToken = null);
+
+public sealed record AuditDatabaseRequest(
+    string? ConnectionString = null,
+    bool? UseSample = null,
+    List<string>? Tables = null,
+    string? TargetDatabase = null,
+    bool? CopyData = null);
 
 public sealed record AddMemoryRequest(
     string? Category,
@@ -54,6 +69,14 @@ public static class WebServer
 {
     private const string SampleDryRunConnectionString =
         "Server=sample-sql.local,1433;Database=Northwind2014;User Id=demo;TrustServerCertificate=True;";
+
+    private const string SourceRepoZipUrl =
+        "https://github.com/sollicito/agenticgennetta/archive/refs/heads/main.zip";
+
+    private const string DocxContentType =
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+    private static readonly TimeSpan PreMigrationApprovalTtl = TimeSpan.FromMinutes(15);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -90,6 +113,7 @@ public static class WebServer
             ? parsedConc
             : 1;
         using var concurrencyGate = new SemaphoreSlim(maxConcurrentRuns, maxConcurrentRuns);
+        var preMigrationApprovals = new ConcurrentDictionary<string, PreMigrationApprovalEntry>(StringComparer.Ordinal);
 
         WebApplicationBuilder builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -148,16 +172,143 @@ public static class WebServer
             return Results.Content(DashboardHtml.Content, "text/html; charset=utf-8");
         });
 
+        app.MapGet("/docs", (HttpContext ctx) =>
+        {
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            return Results.Content(DocsHtml.Content, "text/html; charset=utf-8");
+        });
+
         app.MapGet("/api/spec/md", () => ServeSpecFile("CodeGenNetta-Agentic-Specification.md", "text/markdown; charset=utf-8"));
         app.MapGet("/api/spec/pdf", () => ServeSpecFile("CodeGenNetta-Agentic-Specification.pdf", "application/pdf"));
+        app.MapGet("/api/spec/docx", () => ServeSpecFile("CodeGenNetta-Agentic-Specification.docx", DocxContentType));
+        app.MapGet("/api/spec/doc", () => ServeSpecFile("CodeGenNetta-Agentic-Specification.docx", DocxContentType));
+
+        app.MapGet("/api/spec/generated/md", () => ServeSpecFile("CodeGenNetta-Generated-App-Specification.md", "text/markdown; charset=utf-8"));
+        app.MapGet("/api/spec/generated/pdf", () => ServeSpecFile("CodeGenNetta-Generated-App-Specification.pdf", "application/pdf"));
+        app.MapGet("/api/spec/generated/docx", () => ServeSpecFile("CodeGenNetta-Generated-App-Specification.docx", DocxContentType));
+        app.MapGet("/api/spec/generated/doc", () => ServeSpecFile("CodeGenNetta-Generated-App-Specification.docx", DocxContentType));
+
+        app.MapGet("/api/source/zip", () => Results.Redirect(SourceRepoZipUrl, permanent: false));
+
+        app.MapPost("/api/database/audit", async (HttpRequest httpReq, CancellationToken token) =>
+        {
+            AuditDatabaseRequest? payload;
+            try
+            {
+                payload = await JsonSerializer.DeserializeAsync<AuditDatabaseRequest>(httpReq.Body, JsonOptions, token);
+            }
+            catch (JsonException ex)
+            {
+                return Results.BadRequest(new { error = $"Invalid JSON payload: {ex.Message}" });
+            }
+
+            payload ??= new AuditDatabaseRequest();
+            bool useSample = payload.UseSample ?? false;
+            bool copyData = payload.CopyData ?? true;
+            string? envConn = env("CODEGENNETTA_CONNECTION_STRING");
+
+            DatabaseSchemaSnapshot snapshot;
+            DatabaseAuditReport audit;
+            string sourceServer;
+            string sourceDatabase;
+            bool samplePreview = false;
+
+            if (useSample)
+            {
+                samplePreview = true;
+                snapshot = BuildSampleLegacySnapshot();
+                audit = LegacySchemaAuditor.Audit(snapshot);
+                sourceServer = "sample-legacy-sql.local,1433";
+                sourceDatabase = snapshot.DatabaseName;
+            }
+            else
+            {
+                string? conn = !string.IsNullOrWhiteSpace(payload.ConnectionString) ? payload.ConnectionString : envConn;
+                if (string.IsNullOrWhiteSpace(conn))
+                {
+                    return Results.BadRequest(new
+                    {
+                        error = "A SQL Server connection string is required to audit a live database (or pass useSample: true for a sample messy-database preview)."
+                    });
+                }
+
+                MigrationRequest probeReq;
+                try
+                {
+                    probeReq = MigrationRequest.CreateValidated(
+                        conn,
+                        "AuditProbeApp",
+                        runsGuard.ResolveSafePath("audit-probe"),
+                        tables: payload.Tables,
+                        dryRun: true,
+                        force: true,
+                        preMigrateTargetDatabase: payload.TargetDatabase);
+                }
+                catch (ArgumentException ex)
+                {
+                    return Results.BadRequest(new { error = SecretRedactor.Redact(ex.Message) });
+                }
+
+                try
+                {
+                    (snapshot, audit) = await pipeline.AuditDatabaseAsync(probeReq, token);
+                }
+                catch (Exception ex)
+                {
+                    return Results.BadRequest(new { error = $"Database schema audit failed: {SecretRedactor.Redact(ex.Message)}" });
+                }
+
+                sourceServer = InputValidator.ExtractServerName(probeReq.ConnectionString);
+                sourceDatabase = probeReq.DatabaseName;
+            }
+
+            DatabasePreMigrationPlan plan;
+            try
+            {
+                plan = pipeline.PlanPreMigration(snapshot, audit, payload.TargetDatabase, copyData);
+            }
+            catch (ArgumentException ex)
+            {
+                return Results.BadRequest(new { error = SecretRedactor.Redact(ex.Message) });
+            }
+
+            PruneExpiredApprovals(preMigrationApprovals);
+            string? approvalToken = null;
+            DateTimeOffset? expiresAtUtc = null;
+            if (!samplePreview)
+            {
+                approvalToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
+                expiresAtUtc = DateTimeOffset.UtcNow.Add(PreMigrationApprovalTtl);
+                preMigrationApprovals[approvalToken] = new PreMigrationApprovalEntry(
+                    sourceServer,
+                    sourceDatabase,
+                    plan.TargetDatabase,
+                    plan.CopyData,
+                    expiresAtUtc.Value);
+            }
+
+            return Results.Ok(new
+            {
+                samplePreview,
+                sourceServer,
+                sourceDatabase,
+                targetDatabase = plan.TargetDatabase,
+                copyData = plan.CopyData,
+                approvalToken,
+                approvalExpiresAtUtc = expiresAtUtc,
+                audit,
+                plan
+            });
+        });
 
         app.MapGet("/api/status", async (CancellationToken token) =>
         {
             bool hasGemini = !string.IsNullOrWhiteSpace(env("GEMINI_API_KEY"));
+            bool hasAnthropic = !string.IsNullOrWhiteSpace(env("ANTHROPIC_API_KEY"));
             bool hasOpenAi = !string.IsNullOrWhiteSpace(env("OPENAI_API_KEY"));
             bool hasOtlp = !string.IsNullOrWhiteSpace(env("OTEL_EXPORTER_OTLP_ENDPOINT"));
-            string activeProvider = hasGemini ? "gemini" : hasOpenAi ? "openai" : "none (deterministic only)";
-            string activeModel = hasGemini ? options.GeminiModel : hasOpenAi ? options.OpenAiModel : "n/a";
+            string activeProvider = hasGemini ? "gemini" : hasAnthropic ? "anthropic" : hasOpenAi ? "openai" : "none (deterministic only)";
+            string activeModel = hasGemini ? options.GeminiModel : hasAnthropic ? options.AnthropicModel : hasOpenAi ? options.OpenAiModel : "n/a";
 
             string? defaultConn = env("CODEGENNETTA_CONNECTION_STRING");
             bool hasDefaultConn = !string.IsNullOrWhiteSpace(defaultConn);
@@ -174,10 +325,13 @@ public static class WebServer
                 modelRoutingEnabled = options.EnableModelRouting,
                 modelTiers = hasGemini
                     ? new { fast = options.GeminiFastModel, balanced = options.GeminiModel, reasoning = options.GeminiReasoningModel }
-                    : hasOpenAi
-                        ? new { fast = options.OpenAiFastModel, balanced = options.OpenAiModel, reasoning = options.OpenAiReasoningModel }
-                        : (object?)null,
+                    : hasAnthropic
+                        ? new { fast = options.AnthropicFastModel, balanced = options.AnthropicModel, reasoning = options.AnthropicReasoningModel }
+                        : hasOpenAi
+                            ? new { fast = options.OpenAiFastModel, balanced = options.OpenAiModel, reasoning = options.OpenAiReasoningModel }
+                            : (object?)null,
                 geminiConfigured = hasGemini,
+                anthropicConfigured = hasAnthropic,
                 openAiConfigured = hasOpenAi,
                 otlpConfigured = hasOtlp,
                 defaultConnectionConfigured = hasDefaultConn,
@@ -359,6 +513,53 @@ public static class WebServer
             string runId = $"{(mode == "agent" ? "run" : "mig")}-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}"[..28];
             string runOutputDir = runsGuard.ResolveSafePath(runId);
 
+            bool preMigrate = payload.PreMigrate ?? false;
+            bool preMigrateCopyData = payload.PreMigrateCopyData ?? true;
+            bool preMigrationApproved = payload.PreMigrationApproved ?? false;
+            string? targetDb = string.IsNullOrWhiteSpace(payload.PreMigrateTargetDatabase)
+                ? null
+                : payload.PreMigrateTargetDatabase.Trim();
+
+            if (preMigrate && !dryRun)
+            {
+                if (!preMigrationApproved || string.IsNullOrWhiteSpace(payload.PreMigrationApprovalToken))
+                {
+                    return (null, Results.BadRequest(new
+                    {
+                        error = "Pre-migration requires explicit human approval. Run 'Audit & Pre-Migrate Legacy DB', review the generated SQL plan, and approve before executing.",
+                        errorCode = "APPROVAL_REQUIRED"
+                    }));
+                }
+
+                PruneExpiredApprovals(preMigrationApprovals);
+                if (!preMigrationApprovals.TryRemove(payload.PreMigrationApprovalToken.Trim(), out PreMigrationApprovalEntry? entry) ||
+                    entry.ExpiresAtUtc < DateTimeOffset.UtcNow)
+                {
+                    return (null, Results.BadRequest(new
+                    {
+                        error = "Pre-migration approval token is missing, already used, or expired. Re-run the schema audit to obtain a fresh approval token.",
+                        errorCode = "APPROVAL_REQUIRED"
+                    }));
+                }
+
+                string reqServer = InputValidator.ExtractServerName(conn);
+                string reqDb = InputValidator.ExtractDatabaseName(conn);
+                string resolvedTarget = targetDb ?? entry.TargetDatabase;
+                if (!string.Equals(entry.Server, reqServer, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(entry.SourceDatabase, reqDb, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(entry.TargetDatabase, resolvedTarget, StringComparison.OrdinalIgnoreCase) ||
+                    entry.CopyData != preMigrateCopyData)
+                {
+                    return (null, Results.BadRequest(new
+                    {
+                        error = "Pre-migration approval token does not match the requested source server, source database, target database, or copy-data setting. Re-run the schema audit and re-approve.",
+                        errorCode = "APPROVAL_REQUIRED"
+                    }));
+                }
+
+                targetDb = entry.TargetDatabase;
+            }
+
             MigrationRequest request;
             try
             {
@@ -374,7 +575,12 @@ public static class WebServer
                     dryRun,
                     force: true,
                     useDataAnnotations: payload.UseDataAnnotations ?? false,
-                    useDatabaseNames: payload.UseDatabaseNames ?? false);
+                    useDatabaseNames: payload.UseDatabaseNames ?? false,
+                    auditSchema: (payload.AuditSchema ?? false) || preMigrate,
+                    preMigrate: preMigrate,
+                    preMigrateTargetDatabase: targetDb,
+                    preMigrateCopyData: preMigrateCopyData,
+                    preMigrationApproved: preMigrationApproved);
             }
             catch (Exception ex) when (ex is ArgumentException)
             {
@@ -392,6 +598,10 @@ public static class WebServer
                     GeminiFastModel = options.GeminiFastModel,
                     GeminiModel = options.GeminiModel,
                     GeminiReasoningModel = options.GeminiReasoningModel,
+                    AnthropicFastModel = options.AnthropicFastModel,
+                    AnthropicModel = options.AnthropicModel,
+                    AnthropicReasoningModel = options.AnthropicReasoningModel,
+                    AnthropicBaseUrl = options.AnthropicBaseUrl,
                     OpenAiFastModel = options.OpenAiFastModel,
                     OpenAiModel = options.OpenAiModel,
                     OpenAiReasoningModel = options.OpenAiReasoningModel,
@@ -423,7 +633,7 @@ public static class WebServer
                     return (null, Results.BadRequest(new
                     {
                         error = llmError ?? "No LLM API key configured.",
-                        hint = "Configure GEMINI_API_KEY or OPENAI_API_KEY on the Cloud Run service, or enable 'Fallback to deterministic'."
+                        hint = "Configure GEMINI_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY on the Cloud Run service, or enable 'Fallback to deterministic'."
                     }));
                 }
             }
@@ -449,7 +659,8 @@ public static class WebServer
                 {
                     onProgress?.Invoke("agent", "running", "Autonomous multi-agent supervisor is planning and executing...");
                     var agent = new MigrationAgent(prep.Router, tools, pipeline, fs, memory, contextManager, prep.EffectiveOptions, agentLogger);
-                    AgentRunResult agentRes = await agent.RunAsync(prep.Request, prep.Payload.Goal, new AutoApproveGate(), prep.RunId, tracePath, token);
+                    IApprovalGate runGate = new WebRunApprovalGate(prep.Request.PreMigrationApproved || prep.DryRun);
+                    AgentRunResult agentRes = await agent.RunAsync(prep.Request, prep.Payload.Goal, runGate, prep.RunId, tracePath, token);
                     return new
                     {
                         report = agentRes.Report,
@@ -667,6 +878,111 @@ public static class WebServer
         await Microsoft.Extensions.Hosting.HostingAbstractionsHostExtensions.RunAsync(app, ct);
         return 0;
     }
+
+    private sealed record PreMigrationApprovalEntry(
+        string Server,
+        string SourceDatabase,
+        string TargetDatabase,
+        bool CopyData,
+        DateTimeOffset ExpiresAtUtc);
+
+    private sealed class WebRunApprovalGate(bool allowPreMigration) : IApprovalGate
+    {
+        public Task<ApprovalDecision> RequestApprovalAsync(ITool tool, string redactedArguments, CancellationToken ct = default)
+        {
+            if (tool.RiskLevel == ToolRiskLevel.ReadOnly)
+            {
+                return Task.FromResult(ApprovalDecision.Approved);
+            }
+
+            if (string.Equals(tool.Name, "execute_database_premigration", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(allowPreMigration ? ApprovalDecision.Approved : ApprovalDecision.Denied);
+            }
+
+            return Task.FromResult(tool.RiskLevel == ToolRiskLevel.Destructive
+                ? ApprovalDecision.Denied
+                : ApprovalDecision.Approved);
+        }
+    }
+
+    private static void PruneExpiredApprovals(ConcurrentDictionary<string, PreMigrationApprovalEntry> store)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (KeyValuePair<string, PreMigrationApprovalEntry> kv in store)
+        {
+            if (kv.Value.ExpiresAtUtc < now)
+            {
+                store.TryRemove(kv.Key, out _);
+            }
+        }
+    }
+
+    private static DatabaseSchemaSnapshot BuildSampleLegacySnapshot() =>
+        new(
+            "LegacyOrders2014",
+            110,
+            [
+                new TableSchema(
+                    "dbo",
+                    "Order Details",
+                    IsView: false,
+                    Columns:
+                    [
+                        new ColumnSchema("Order ID", "int", IsNullable: false),
+                        new ColumnSchema("Product Code", "varchar", MaxLength: 40, IsNullable: false),
+                        new ColumnSchema("Unit Price", "money", Precision: 19, Scale: 4, IsNullable: false),
+                        new ColumnSchema("Notes", "ntext", IsNullable: true),
+                        new ColumnSchema("RawPayload", "sql_variant", IsNullable: true),
+                        new ColumnSchema("class", "nvarchar", MaxLength: 60, IsNullable: true),
+                        new ColumnSchema("Created Date", "datetime", IsNullable: false)
+                    ],
+                    PrimaryKeyColumns: ["Order ID", "Product Code"],
+                    ForeignKeys: [],
+                    ApproximateRowCount: 4820),
+                new TableSchema(
+                    "dbo",
+                    "AuditLog",
+                    IsView: false,
+                    Columns:
+                    [
+                        new ColumnSchema("EventTime", "smalldatetime", IsNullable: false),
+                        new ColumnSchema("Message", "text", IsNullable: true),
+                        new ColumnSchema("Snapshot", "image", IsNullable: true),
+                        new ColumnSchema("RowVer", "timestamp", IsNullable: false)
+                    ],
+                    PrimaryKeyColumns: [],
+                    ForeignKeys: [],
+                    ApproximateRowCount: 19500),
+                new TableSchema(
+                    "dbo",
+                    "Users",
+                    IsView: false,
+                    Columns:
+                    [
+                        new ColumnSchema("UserId", "int", IsNullable: false, IsIdentity: true),
+                        new ColumnSchema("Email", "nvarchar", MaxLength: 200, IsNullable: false)
+                    ],
+                    PrimaryKeyColumns: ["UserId"],
+                    ForeignKeys: [],
+                    ApproximateRowCount: 420),
+                new TableSchema(
+                    "sales",
+                    "Users",
+                    IsView: false,
+                    Columns:
+                    [
+                        new ColumnSchema("UserId", "int", IsNullable: false, IsIdentity: true),
+                        new ColumnSchema("Territory", "nvarchar", MaxLength: 80, IsNullable: true),
+                        new ColumnSchema("ManagerId", "int", IsNullable: true)
+                    ],
+                    PrimaryKeyColumns: ["UserId"],
+                    ForeignKeys:
+                    [
+                        new ForeignKeySchema("FK_SalesUsers_Users", "ManagerId", "dbo", "Users", "UserId", "CASCADE")
+                    ],
+                    ApproximateRowCount: 85)
+            ]);
 
     private sealed record PreparedRun(
         string Mode,

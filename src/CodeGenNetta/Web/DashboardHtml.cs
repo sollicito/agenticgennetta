@@ -79,6 +79,14 @@ internal static class DashboardHtml
             .btn.secondary:hover:not(:disabled) { background: var(--surface2); box-shadow: none; }
             .btn.ok { background: var(--ok-btn); color: var(--ok-btn-ink); border-color: var(--ok-bd); }
             .btn.ok:hover:not(:disabled) { background: var(--ok-btn-hover); box-shadow: 0 1px 2px rgba(19,115,51,.18); }
+            .btn.lav { background: var(--lav-bg); color: var(--lav); border-color: var(--lav-bd); }
+            .btn.lav:hover:not(:disabled) { background: #e9d2fd; box-shadow: none; }
+            .audit-summary { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0 14px; }
+            .approval-box { border: 1px solid var(--warn-bd); background: var(--warn-bg); color: var(--warn); border-radius: 12px; padding: 13px 15px; margin: 14px 0; font-size: 0.85rem; }
+            .approval-box strong { color: var(--text); }
+            .badge.Blocking, .badge.blocking { background: var(--err-bg); color: var(--err); border: 1px solid var(--err-bd); }
+            .badge.Warning, .badge.warning { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-bd); }
+            .badge.Info, .badge.info { background: var(--accent-bg); color: var(--accent-ink); border: 1px solid var(--accent-bd); }
             pre { background: #f8f9fa; border: 1px solid var(--border-soft); border-radius: 12px; padding: 12px 14px; overflow-x: auto; font-family: var(--mono); font-size: 0.8rem; color: #202124; white-space: pre-wrap; word-break: break-word; }
             table { width: 100%; border-collapse: collapse; font-size: 0.86rem; }
             th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border-soft); }
@@ -202,8 +210,53 @@ internal static class DashboardHtml
                 </div>
                 <div class="actions">
                   <button class="btn" id="runBtn">Run Migration</button>
+                  <button class="btn lav" id="auditBtn" title="Inspect a messy or legacy SQL Server database for schema risks and generate an approval-gated pre-migration plan to a brand-new database">Audit &amp; Pre-Migrate Legacy DB</button>
                   <button class="btn ok" id="demoBtn">Run Sample Dry-Run</button>
                   <button class="btn secondary" id="doctorBtn">Run Doctor Check</button>
+                </div>
+              </div>
+
+              <div class="card" id="auditCard" style="display:none;border-top:4px solid #c58af9">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                  <h2 id="auditTitle" style="margin:0">Legacy Schema Audit &amp; Staging Pre-Migration Plan</h2>
+                  <button type="button" class="btn secondary" id="auditDismissBtn" style="padding:6px 14px;font-size:0.8rem">Dismiss</button>
+                </div>
+                <div id="auditSummaryPills" class="audit-summary"></div>
+                <p id="auditSummaryText" class="muted" style="margin:0 0 12px"></p>
+                <div id="auditIssuesWrap" style="overflow-x:auto;margin-bottom:14px"></div>
+                <div class="grid2" style="margin-bottom:10px">
+                  <div>
+                    <label for="preMigTargetDb">New Target Staging Database Name <span class="muted">(must not exist; source DB stays untouched)</span></label>
+                    <input id="preMigTargetDb" placeholder="e.g. LegacyDb_Modernized" />
+                  </div>
+                  <div style="display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap">
+                    <label style="display:flex;align-items:center;gap:7px;margin:0 0 8px;cursor:pointer">
+                      <input type="checkbox" id="preMigCopyData" checked style="width:auto;accent-color:var(--accent)" />
+                      Copy data into new database
+                    </label>
+                    <button type="button" class="btn secondary" id="replanBtn" style="margin-bottom:2px">Re-plan SQL</button>
+                  </div>
+                </div>
+                <details open style="margin-bottom:8px">
+                  <summary>Preview <code>01_create_schema.sql</code> (New Staging DB DDL)</summary>
+                  <pre id="auditDdlPre" style="max-height:220px;overflow-y:auto"></pre>
+                </details>
+                <details style="margin-bottom:8px">
+                  <summary>Preview <code>02_copy_data.sql</code> (Type-Safe Data Copy)</summary>
+                  <pre id="auditCopyPre" style="max-height:200px;overflow-y:auto"></pre>
+                </details>
+                <details style="margin-bottom:8px">
+                  <summary>Preview <code>03_verify_counts.sql</code> (Row-Count Verification)</summary>
+                  <pre id="auditVerifyPre" style="max-height:160px;overflow-y:auto"></pre>
+                </details>
+                <div class="approval-box" id="auditApprovalBox">
+                  <strong>Human Approval Required:</strong> Your original database will <strong>never</strong> be altered.
+                  Clicking <strong>Approve Pre-Migration &amp; Generate App</strong> below will create the brand-new staging database
+                  above, copy your data with modernized types and primary keys, and scaffold the .NET 8 application from the clean database.
+                </div>
+                <div class="actions">
+                  <button type="button" class="btn ok" id="approvePreMigBtn">Approve Pre-Migration &amp; Generate App</button>
+                  <button type="button" class="btn secondary" id="cancelPreMigBtn">Cancel / Keep Original DB</button>
                 </div>
               </div>
 
@@ -287,12 +340,9 @@ internal static class DashboardHtml
             </section>
           </main>
 
-          <footer class="app-footer" aria-label="Application specification">
+          <footer class="app-footer" aria-label="Documentation and specifications">
             <span class="spec-dark-links">
-              Spec:
-              <a href="/api/spec/md" download="CodeGenNetta-Agentic-Specification.md" draggable="false">MD</a>
-              &middot;
-              <a href="/api/spec/pdf" download="CodeGenNetta-Agentic-Specification.pdf" draggable="false">PDF</a>
+              <a href="/docs" draggable="false">Docs &amp; Specs</a>
             </span>
           </footer>
 
@@ -450,7 +500,7 @@ internal static class DashboardHtml
               updateConnPreview();
               $('versionPill').textContent = 'v' + s.version;
               const provEl = $('statProvider');
-              if (s.geminiConfigured || s.openAiConfigured) {
+              if (s.geminiConfigured || s.anthropicConfigured || s.openAiConfigured) {
                 provEl.textContent = s.modelRoutingEnabled && s.modelTiers ? `${s.provider} (3-tier)` : `${s.provider} / ${s.model}`;
                 provEl.title = s.modelTiers ? `Fast: ${s.modelTiers.fast} | Balanced: ${s.modelTiers.balanced} | Reasoning: ${s.modelTiers.reasoning}` : '';
               } else {
@@ -463,6 +513,7 @@ internal static class DashboardHtml
               $('statRuns').textContent = s.runCount;
               $('statusPills').innerHTML = [
                 `<span class="pill ${s.geminiConfigured ? 'ok' : ''}">Gemini: ${s.geminiConfigured ? 'ready' : 'not set'}</span>`,
+                `<span class="pill ${s.anthropicConfigured ? 'ok' : ''}">Claude: ${s.anthropicConfigured ? 'ready' : 'not set'}</span>`,
                 `<span class="pill ${s.openAiConfigured ? 'ok' : ''}">OpenAI: ${s.openAiConfigured ? 'ready' : 'not set'}</span>`,
                 `<span class="pill ${s.modelRoutingEnabled ? 'ok' : ''}" title="${esc(s.modelTiers ? `Fast: ${s.modelTiers.fast} · Balanced: ${s.modelTiers.balanced} · Reasoning: ${s.modelTiers.reasoning}` : 'Dynamic routing by task complexity')}">Routing: ${s.modelRoutingEnabled ? '3-tier' : 'static'}</span>`,
                 `<span class="pill ${s.otlpConfigured ? 'ok' : ''}">OTel: ${s.otlpConfigured ? 'OTLP' : 'local JSONL'}</span>`,
@@ -470,8 +521,8 @@ internal static class DashboardHtml
               ].join('');
 
               const banner = $('keyBanner');
-              if (!s.geminiConfigured && !s.openAiConfigured) {
-                banner.textContent = 'No LLM API key is configured on this Cloud Run service yet. Deterministic migrations, dry-runs, doctor, memory, traces, and MCP all work now. Set GEMINI_API_KEY or OPENAI_API_KEY in Cloud Run environment variables/secrets to enable the autonomous multi-agent supervisor.';
+              if (!s.geminiConfigured && !s.anthropicConfigured && !s.openAiConfigured) {
+                banner.textContent = 'No LLM API key is configured on this Cloud Run service yet. Deterministic migrations, legacy DB auditing, dry-runs, doctor, memory, traces, and MCP all work now. Set GEMINI_API_KEY, ANTHROPIC_API_KEY, or OPENAI_API_KEY in Cloud Run environment variables/secrets to enable the autonomous multi-agent supervisor.';
                 banner.classList.add('show');
               } else {
                 banner.classList.remove('show');
@@ -636,6 +687,141 @@ internal static class DashboardHtml
                 btn.disabled = demo.disabled = false;
               }
             }
+
+            let currentAuditState = null;
+
+            async function runLegacyAudit(customTargetDb, customCopyData) {
+              const auditBtn = $('auditBtn');
+              const replanBtn = $('replanBtn');
+              auditBtn.disabled = replanBtn.disabled = true;
+              const card = $('auditCard');
+              card.style.display = 'block';
+              $('auditTitle').textContent = 'Auditing SQL Server Schema...';
+              $('auditSummaryPills').innerHTML = '<span class="pill">Inspecting sys.tables, columns, keys, types, and FKs...</span>';
+              $('auditSummaryText').textContent = '';
+              $('auditIssuesWrap').innerHTML = '';
+              $('auditDdlPre').textContent = 'Generating modernized DDL...';
+              $('auditCopyPre').textContent = '';
+              $('auditVerifyPre').textContent = '';
+              $('approvePreMigBtn').disabled = true;
+
+              try {
+                const rawConn = $('connStr').value.trim();
+                const useSample = $('dryRun').checked || (!rawConn && !defaultConnectionConfigured);
+                const tables = $('tables').value.split(',').map(x => x.trim()).filter(Boolean);
+                const data = await api('/api/database/audit', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    connectionString: rawConn || null,
+                    useSample,
+                    tables,
+                    targetDatabase: customTargetDb || null,
+                    copyData: customCopyData !== undefined ? customCopyData : $('preMigCopyData').checked
+                  })
+                });
+
+                currentAuditState = data;
+                const a = data.audit;
+                const p = data.plan;
+                $('auditTitle').textContent = data.samplePreview
+                  ? `Sample Messy Legacy DB Audit — ${a.databaseName}`
+                  : `Legacy Schema Audit — ${a.databaseName} (${data.sourceServer})`;
+                $('auditSummaryPills').innerHTML = [
+                  `<span class="pill ${a.healthScore >= 85 ? 'ok' : a.healthScore >= 60 ? 'warn' : 'err'}">Source Health: ${a.healthScore}/100</span>`,
+                  `<span class="pill ok">Projected After Pre-Migration: ${p.projectedHealthScore}/100</span>`,
+                  `<span class="pill">Tables: ${a.tableCount} &middot; Views: ${a.viewCount}</span>`,
+                  `<span class="pill ${a.blockingCount > 0 ? 'err' : 'ok'}">Blocking: ${a.blockingCount}</span>`,
+                  `<span class="pill ${a.warningCount > 0 ? 'warn' : 'ok'}">Warnings: ${a.warningCount}</span>`,
+                  `<span class="pill ${a.preMigrationRecommended ? 'warn' : 'ok'}">${a.preMigrationRecommended ? 'Pre-Migration Recommended' : 'Ready for Direct Scaffold'}</span>`
+                ].join('');
+                $('auditSummaryText').textContent = a.summary;
+
+                if (a.issues && a.issues.length) {
+                  $('auditIssuesWrap').innerHTML = `<table>
+                    <thead><tr><th>Severity</th><th>Kind</th><th>Object</th><th>Issue</th><th>Recommended Fix</th></tr></thead>
+                    <tbody>${a.issues.map(i => {
+                      const obj = i.column ? `${i.schema}.${i.table}.${i.column}` : `${i.schema}.${i.table}`;
+                      return `<tr>
+                        <td><span class="badge ${esc(i.severity)}">${esc(i.severity)}</span></td>
+                        <td><code>${esc(i.kind)}</code></td>
+                        <td><code>${esc(obj)}</code></td>
+                        <td>${esc(i.description)}</td>
+                        <td>${esc(i.recommendedFix)}</td>
+                      </tr>`;
+                    }).join('')}</tbody>
+                  </table>`;
+                } else {
+                  $('auditIssuesWrap').innerHTML = '<div class="banner ok show">No legacy schema anti-patterns detected. You can scaffold directly or still stage into a clean copy.</div>';
+                }
+
+                $('preMigTargetDb').value = p.targetDatabase;
+                $('preMigCopyData').checked = !!p.copyData;
+                $('auditDdlPre').textContent = p.ddlScript || '-- (no DDL)';
+                $('auditCopyPre').textContent = p.dataCopyScript || '-- (data copy disabled)';
+                $('auditVerifyPre').textContent = p.verificationScript || '-- (no verification SQL)';
+
+                if (data.samplePreview) {
+                  $('auditApprovalBox').innerHTML = '<strong>Sample Preview Only:</strong> Uncheck <em>Dry Run</em> and enter a live SQL Server connection string (or use the configured default database) to run a live audit and unlock human-approved staging pre-migration.';
+                  $('approvePreMigBtn').disabled = true;
+                } else {
+                  $('auditApprovalBox').innerHTML = `<strong>Human Approval Required:</strong> Your original database <code>${esc(data.sourceDatabase)}</code> will <strong>never</strong> be altered. Approving creates brand-new database <code>${esc(p.targetDatabase)}</code>, ${p.copyData ? 'copies data with modernized types/keys,' : 'creates schema only,'} and scaffolds the .NET 8 app from <code>${esc(p.targetDatabase)}</code>.`;
+                  $('approvePreMigBtn').disabled = false;
+                }
+              } catch (e) {
+                currentAuditState = null;
+                $('auditTitle').textContent = 'Schema Audit Failed';
+                $('auditSummaryPills').innerHTML = '<span class="pill err">Error</span>';
+                $('auditSummaryText').textContent = e.message;
+                $('auditDdlPre').textContent = e.message;
+              } finally {
+                auditBtn.disabled = replanBtn.disabled = false;
+              }
+            }
+
+            $('auditBtn').onclick = () => runLegacyAudit();
+            $('replanBtn').onclick = () => runLegacyAudit($('preMigTargetDb').value.trim(), $('preMigCopyData').checked);
+            $('auditDismissBtn').onclick = $('cancelPreMigBtn').onclick = () => {
+              $('auditCard').style.display = 'none';
+              currentAuditState = null;
+            };
+            $('approvePreMigBtn').onclick = () => {
+              if (!currentAuditState || !currentAuditState.approvalToken) return;
+              const typedTarget = $('preMigTargetDb').value.trim();
+              const typedCopy = $('preMigCopyData').checked;
+              if (typedTarget !== currentAuditState.targetDatabase || typedCopy !== currentAuditState.copyData) {
+                alert('Target database name or Copy Data changed after audit. Click "Re-plan SQL" first so you review the exact SQL before approving.');
+                return;
+              }
+              const rawConn = $('connStr').value.trim();
+              const tables = $('tables').value.split(',').map(x => x.trim()).filter(Boolean);
+              const solName = $('solutionName').value.trim() || suggestSolutionName(currentAuditState.targetDatabase);
+              $('auditCard').style.display = 'none';
+              startRun({
+                mode: $('mode').value,
+                solutionName: solName,
+                compatibilityLevel: parseInt($('compat').value, 10),
+                connectionString: rawConn,
+                useSample: false,
+                goal: $('goal').value.trim() || null,
+                dryRun: false,
+                writeDevConnectionString: $('writeDevConn').checked,
+                useDataAnnotations: $('useDataAnnotations').checked,
+                useDatabaseNames: $('useDatabaseNames').checked,
+                enableModelRouting: $('modelRouting').checked,
+                fallbackToDeterministic: $('fallback').checked,
+                skipApi: $('skipApi').checked,
+                skipTests: $('skipTests').checked,
+                tables,
+                auditSchema: true,
+                preMigrate: true,
+                preMigrateTargetDatabase: currentAuditState.targetDatabase,
+                preMigrateCopyData: currentAuditState.copyData,
+                preMigrationApproved: true,
+                preMigrationApprovalToken: currentAuditState.approvalToken
+              });
+              currentAuditState = null;
+            };
 
             $('runBtn').onclick = () => startRun(null);
             $('demoBtn').onclick = () => startRun({ mode: 'migrate', solutionName: 'NorthwindApp', compatibilityLevel: 120, dryRun: true, useSample: true });
