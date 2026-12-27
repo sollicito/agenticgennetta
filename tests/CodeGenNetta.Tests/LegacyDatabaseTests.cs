@@ -55,12 +55,13 @@ public sealed class LegacyDatabaseTests : IDisposable
             new SqlServerDatabaseService().BuildTargetConnectionString(sourceConnectionString, targetDatabase);
     }
 
-    private sealed class StubProcessRunner : IProcessRunner
+    private sealed class StubProcessRunner(Action<string, IReadOnlyList<string>, string>? onRun = null) : IProcessRunner
     {
         public List<string> Commands { get; } = [];
         public Task<ProcessResult> RunAsync(string command, IReadOnlyList<string> arguments, string workingDirectory, TimeSpan? timeout = null, CancellationToken ct = default)
         {
             Commands.Add($"{command} {string.Join(' ', arguments)}");
+            onRun?.Invoke(command, arguments, workingDirectory);
             return Task.FromResult(new ProcessResult(0, "ok", "", TimeSpan.FromMilliseconds(1), false, command));
         }
     }
@@ -133,7 +134,7 @@ public sealed class LegacyDatabaseTests : IDisposable
             ]);
 
         DatabaseAuditReport audit = LegacySchemaAuditor.Audit(snapshot);
-        audit.Issues.Should().Contain(i => i.Kind == SchemaIssueKind.CompositePrimaryKey && i.Severity == SchemaIssueSeverity.Warning);
+        audit.Issues.Should().Contain(i => i.Kind == SchemaIssueKind.CompositePrimaryKey && i.Severity == SchemaIssueSeverity.Blocking);
 
         DatabasePreMigrationPlan plan = LegacySchemaAuditor.BuildPreMigrationPlan(snapshot, audit);
         TableMigrationMapping map = plan.Tables.Single();
@@ -358,7 +359,22 @@ public sealed class LegacyDatabaseTests : IDisposable
                 new TableSchema("dbo", "Items", false, [new ColumnSchema("Name", "text", IsNullable: true)], [], [])
             ]);
         var dbSvc = new StubSqlService(snapshot);
-        var proc = new StubProcessRunner();
+        string run2Dir = Path.Combine(_tempDir, "run2");
+        string run2Proj = Path.Combine(run2Dir, "MessyApp");
+        var proc = new StubProcessRunner((_, args, _) =>
+        {
+            if (args.Contains("scaffold"))
+            {
+                Directory.CreateDirectory(Path.Combine(run2Proj, "Models"));
+                File.WriteAllText(Path.Combine(run2Proj, "Program.cs"),
+                    "var builder = WebApplication.CreateBuilder(args);\nbuilder.Services.AddControllersWithViews();\nvar app = builder.Build();\napp.Run();\n");
+                File.WriteAllText(Path.Combine(run2Proj, "appsettings.json"), "{}\n");
+                File.WriteAllText(Path.Combine(run2Proj, "Models", "Items.cs"),
+                    "namespace MessyApp.Models;\npublic partial class Items { public int SurrogateId { get; set; } public string? Name { get; set; } }\n");
+                File.WriteAllText(Path.Combine(run2Proj, "Models", "MessyAppContext.cs"),
+                    "namespace MessyApp.Models;\npublic class MessyAppContext { protected override void OnModelCreating(ModelBuilder modelBuilder) { modelBuilder.Entity<Items>(e => { e.HasKey(x => x.SurrogateId); }); } }\n");
+            }
+        });
         var fs = new FileSystem();
         var mem = new JsonMemoryStore(Path.Combine(_tempDir, ".state"), fs);
         var pipeline = new MigrationPipeline(proc, fs, new ModelEnricher(fs), new ModelAnalyzer(fs), mem, NullLogger<MigrationPipeline>.Instance, maxRetries: 0, databaseService: dbSvc);
@@ -381,7 +397,7 @@ public sealed class LegacyDatabaseTests : IDisposable
         MigrationRequest approved = MigrationRequest.CreateValidated(
             "Server=sql.local;Database=MessyDb;User Id=u;Password=p;",
             "MessyApp",
-            Path.Combine(_tempDir, "run2"),
+            run2Dir,
             preMigrate: true,
             preMigrateTargetDatabase: "MessyDb_Modernized",
             preMigrationApproved: true,

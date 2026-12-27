@@ -150,7 +150,7 @@ Using `Microsoft.Data.SqlClient` (`7.1.2`, patched for CVE-2026-62903), `Introsp
 | 1 | `NoPrimaryKey` | `Blocking` | Heap base table with no primary key (crashes CRUD scaffolding) | Adds non-colliding `SurrogateId INT IDENTITY(1,1)` clustered PK |
 | 2 | `UnsupportedDataType` | `Blocking` | `sql_variant`, `hierarchyid`, `geometry`, `geography` | Converts column to `NVARCHAR(MAX)` with `CAST([Col] AS NVARCHAR(MAX))` |
 | 3 | `CrossSchemaNameCollision` | `Blocking` | Same table name across multiple schemas (e.g., `dbo.Users` + `sales.Users`) | Prefixes non-`dbo` colliding tables (`SalesUsers`) with unique target names |
-| 4 | `CompositePrimaryKey` | `Warning` | Multi-column PK (not supported by standard MVC CRUD scaffolder) | Adds surrogate `INT IDENTITY(1,1)` PK and preserves natural key via `CREATE UNIQUE NONCLUSTERED INDEX` |
+| 4 | `CompositePrimaryKey` | `Blocking` | Multi-column PK (not supported by standard MVC CRUD scaffolder) | Adds surrogate `INT IDENTITY(1,1)` PK and preserves natural key via `CREATE UNIQUE NONCLUSTERED INDEX` |
 | 5 | `LegacyDataType` | `Warning` | `text`, `ntext`, `image`, `money`, `smallmoney`, `datetime`, `smalldatetime`, `timestamp` | Maps to `VARCHAR(MAX)`, `NVARCHAR(MAX)`, `VARBINARY(MAX)`, `DECIMAL(19,4)`, `DECIMAL(10,4)`, `DATETIME2(3)`, `DATETIME2(0)`, `ROWVERSION` |
 | 6 | `ProblematicTableName` | `Warning` | Spaces, hyphens, punctuation, leading digits, or reserved C#/SQL keywords (`Order Details`, `class`) | Normalizes into clean PascalCase C#/SQL identifiers with collision deduplication |
 | 7 | `ProblematicColumnName` | `Warning` | Spaces, symbols, leading digits, or reserved keywords in columns | Normalizes into valid PascalCase identifiers with deduplication |

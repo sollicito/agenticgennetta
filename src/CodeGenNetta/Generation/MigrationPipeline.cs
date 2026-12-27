@@ -549,8 +549,9 @@ public sealed class MigrationPipeline
             {
                 if (!request.DryRun && !request.PreMigrationApproved)
                 {
-                    throw new InvalidOperationException(
-                        "Database pre-migration requires explicit human approval before creating a new staging database. Review the schema audit and SQL plan, then pass --approve-premigration (CLI) or click Approve in the web dashboard.");
+                    await RunStepAsync("premigrate_approval", () =>
+                        Task.FromException<string>(new InvalidOperationException(
+                            "Database pre-migration requires explicit human approval before creating a new staging database. Review the schema audit and SQL plan, then pass --approve-premigration (CLI) or click Approve in the web dashboard.")));
                 }
 
                 DatabaseSchemaSnapshot? snapshot = null;
@@ -692,9 +693,13 @@ public sealed class MigrationPipeline
                 });
             }
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             status = "failed";
+            if (errors.Count == 0)
+            {
+                errors.Add(SecretRedactor.Redact(ex.Message));
+            }
             rootSpan?.SetStatus(ActivityStatusCode.Error, errors.LastOrDefault());
         }
 

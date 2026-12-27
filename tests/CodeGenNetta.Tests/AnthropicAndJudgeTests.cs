@@ -122,7 +122,7 @@ public sealed class AnthropicAndJudgeTests
 
         redacted.Should().NotContain("secret-val-999");
         redacted.Should().NotContain("ABCDEF1234567890");
-        redacted.Should().Contain("[REDACTED]");
+        redacted.Should().Contain(SecretRedactor.Redacted);
     }
 
     [Fact]
